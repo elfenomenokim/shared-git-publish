@@ -16,6 +16,7 @@ import time
 import uuid
 
 from .profile import profile
+from .transport import run_with_file_input
 
 
 _object_preparation_deadline = ContextVar('object_preparation_deadline', default=None)
@@ -37,8 +38,8 @@ def git(repo, *args, env=None, data=None, check=True):
     timeout = 120 if deadline is None else min(120, deadline - time.monotonic())
     if timeout <= 0:
         raise RuntimeError('object preparation exceeded 300-second total budget')
-    result = subprocess.run(['git', '-C', str(repo), *args], env=env, input=data,
-                            capture_output=True, timeout=timeout)
+    result = run_with_file_input(['git', '-C', str(repo), *args], env=env, input_data=data,
+                                 capture_output=True, timeout=timeout)
     if check and result.returncode:
         raise RuntimeError(result.stderr.decode(errors='replace').strip())
     return result
@@ -146,16 +147,23 @@ def work_entry(repo, path, shadowed=(), allow_directory=False):
     return (b'100755' if executable and mode & stat.S_IXUSR else b'100644'), blob
 
 
+RUNTIME_DATA_SUFFIXES = {'.json', '.jsonl', '.sqlite', '.sqlite3', '.db', '.csv', '.ndjson', '.parquet', '.pkl'}
+
+
+def runtime_data_path(path):
+    """Files a live job may rewrite at any moment; adoption never merges into them."""
+    return (Path(path).name.rstrip().lower().endswith(('-wal', '-shm', '-journal'))
+            or any(re.sub(r'-(?:wal|shm|journal)$', '', suffix.strip().lower()) in RUNTIME_DATA_SUFFIXES
+                   for suffix in Path(path).suffixes))
+
+
 def committed_ancestor_entry(repo, target, path, entry):
     """Whether exact mode and bytes occur in the incoming path history."""
     if not entry or entry[0] not in (b'100644', b'100755', b'120000'):
         return False
     # Runtime data may be rewritten by a live job to bytes that coincidentally
     # match history. Preserve those bytes rather than treating them as lag.
-    data_suffixes = {'.json', '.jsonl', '.sqlite', '.sqlite3', '.db', '.csv', '.ndjson', '.parquet', '.pkl'}
-    if (Path(path).name.rstrip().lower().endswith(('-wal', '-shm', '-journal'))
-            or any(re.sub(r'-(?:wal|shm|journal)$', '', suffix.strip().lower()) in data_suffixes
-                   for suffix in Path(path).suffixes)):
+    if runtime_data_path(path):
         return False
     history = git(repo, 'log', '--format=', '--raw', '--no-abbrev', '--no-renames',
                   target, '--', ':(literal)' + path).stdout
@@ -189,6 +197,50 @@ def merge_published_work(repo, path, staged, target, working, scratch):
         raise BlockedPath('published-base merge conflict', path)
     oid = git(repo, 'hash-object', '-w', '--stdin', data=merged.stdout).stdout.decode().strip()
     return working, dict(working, oid=oid)
+
+
+def local_bases_file(repo):
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip())
+    return common / (profile.get().scratch_prefix + 'local-bases.json')
+
+
+def read_local_bases(repo):
+    """path -> {'base': blob the local bytes came from, 'head': blob HEAD held when recorded}."""
+    try:
+        data = json.loads(local_bases_file(repo).read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_local_bases(repo, bases):
+    file = local_bases_file(repo)
+    if not bases:
+        file.unlink(missing_ok=True)
+        return
+    tmp = file.with_name(file.name + '.' + uuid.uuid4().hex)
+    tmp.write_text(json.dumps(bases, indent=1, sort_keys=True) + '\n')
+    os.replace(tmp, file)
+
+
+def record_local_bases(repo, target, conflicts):
+    """Keep each conflicting local edit's true base; drop entries whose bytes now equal HEAD."""
+    bases = read_local_bases(repo)
+    for path, (before, after) in conflicts.items():
+        earlier = bases.get(path)
+        # A chain of adoptions keeps the first base: the bytes still derive from it.
+        base = earlier['base'] if earlier and earlier.get('head') == before else before
+        bases[path] = {'base': base, 'head': after}
+    for path in list(bases):
+        head_entry = git(repo, 'ls-tree', target, '--', path).stdout.split()
+        repo_path = Path(repo) / path
+        if (not head_entry or not repo_path.is_file()
+                or git(repo, 'hash-object', '--', path).stdout.decode().strip() == head_entry[2].decode()):
+            bases.pop(path)
+        elif path not in conflicts and bases[path].get('head') != head_entry[2].decode():
+            bases.pop(path)  # HEAD moved past the record without a fresh conflict: stale.
+    write_local_bases(repo, bases)
+    return sorted(conflicts)
 
 
 def pending_prefix():
@@ -625,7 +677,24 @@ def prepare_adoption_objects(repo, head, target, remote='origin', deadline=None)
         return fetched + fetch_missing_objects(repo, approved, remote)
 
 
-def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin'):
+def superseded_by(repo, head, target):
+    """Whether everything the local-only commits changed is already in `target`.
+
+    A raw local commit whose content was later published in a fuller commit is
+    neither patch-equivalent nor unpublished work. Its combined change since the merge
+    base reverse-applies cleanly onto `target`'s tree exactly when `target` already holds it.
+    """
+    base = git(repo, 'merge-base', head, target).stdout.decode().strip()
+    patch = git(repo, 'diff', '--binary', '--full-index', '--no-renames', base, head, '--', '.').stdout
+    if not patch:
+        return True
+    with tempfile.TemporaryDirectory(prefix=profile.get().scratch_prefix + 'superseded-') as td:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / 'index'))
+        git(repo, 'read-tree', target, env=env)
+        return git(repo, 'apply', '--cached', '--reverse', '--check', '-', env=env, data=patch, check=False).returncode == 0
+
+
+def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin', superseded=()):
     repo = Path(git(repo, 'rev-parse', '--show-toplevel').stdout.decode().strip()).resolve()
     current = git(repo, 'symbolic-ref', '--short', '-q', 'HEAD', check=False)
     if current.returncode or current.stdout.decode().strip() != branch:
@@ -650,11 +719,20 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
     fetched_objects = prepare_adoption_objects(repo, head, target, remote=remote, deadline=preparation_deadline)
     if git(repo, 'merge-base', '--is-ancestor', head, target, check=False).returncode:
         cherries = git(repo, 'cherry', target, head).stdout.decode().splitlines()
+        # A caller may name raw local commits that a later published commit replaced (the lead read both): they count
+        # as published. Original HEAD and index stay under refs/feno-align/, so the named commits remain recoverable.
+        named = [git(repo, 'rev-parse', '--verify', '--end-of-options', one + '^{commit}').stdout.decode().strip()
+                 for one in superseded]
+        if named and all(line.startswith('-') or line.split()[-1] in named for line in cherries):
+            cherries = ['- ' + line.split()[-1] for line in cherries]
         if not publish_local and (not cherries or any(not line.startswith('-') for line in cherries)):
             return {'status': 'skipped', 'head': head,
                     'reason': 'not a fast-forward: the checkout has unpublished local commits',
                     'unpublished_commits': unpublished_commits(repo, target)}
-        if any(line.startswith('+') for line in cherries):
+        if any(line.startswith('+') for line in cherries) and superseded_by(repo, head, target):
+            # Already published in fuller form: aligning loses nothing, and republishing would revert the newer lines.
+            patch_equivalent = True
+        elif any(line.startswith('+') for line in cherries):
             # Committed local work is never discarded. Publish it through the same bounded route.
             from .unit import publish_unit
             base = git(repo, 'merge-base', head, target).stdout.decode().strip()
@@ -712,8 +790,41 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             # carry that delta across the incoming change.
             stale_reset = {}
             published_merges = {}
+            conflict_bases = {}
+            local_bases = read_local_bases(repo)
             for path, before, after in changes:
                 staged = entries.get(path)
+                if (staged == before and before and after
+                        and before[0] in (b'100644', b'100755') and before[0] == after[0]):
+                    # An unstaged local edit over an incoming change was derived from
+                    # `before`. Moving HEAD to `after` while keeping those bytes would
+                    # turn the edit into a silent revert of the incoming change, which the
+                    # next publish_working then pushes. Carry the edit across with
+                    # a three-way merge (as for staged edits above and git's
+                    # pull --autostash). A same-line conflict or a runtime data file
+                    # keeps the local bytes and records their base instead.
+                    work = work_entry(repo, path, shadowed, path in incoming_directories)
+                    if work and work not in (before, after):
+                        working = raw_work(repo, path, save=True)
+                        raw_entry = (work[0], working['oid'].encode()) if 'oid' in working else None
+                        if not committed_ancestor_entry(repo, target, path, raw_entry):
+                            if working['kind'] != 'file' or work[0] != before[0]:
+                                raise BlockedPath('incoming change overlaps local work of another type', path)
+                            recorded = local_bases.get(path) or {}
+                            # A conflict kept earlier still derives from its recorded base.
+                            origin = ((before[0], recorded['base'].encode())
+                                      if recorded.get('head') == before[1].decode() else before)
+                            try:
+                                if runtime_data_path(path):
+                                    raise BlockedPath('runtime data is never merged in place', path)
+                                published_merges[path] = merge_published_work(repo, path, origin, after, working, td)
+                            except BlockedPath:
+                                # Keep the local bytes on disk (adoption never refuses over peer
+                                # work) and record the version they came from, so publish_working
+                                # merges against it instead of HEAD and refuses a conflict
+                                # rather than reverting the incoming change.
+                                conflict_bases[path] = (before[1].decode(), after[1].decode())
+                    continue
                 if staged in (before, after):
                     continue
                 if staged is not None and committed_ancestor_entry(repo, target, path, staged):
@@ -906,12 +1017,15 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 raise RuntimeError('HEAD changed after adoption' + ('; pending ' + transaction['id'] if transaction else ''))
             if transaction:
                 finish_transaction(repo, transaction)
+            recorded = record_local_bases(repo, target, conflict_bases)
             result = {'status': 'adopted', 'head_before': head, 'head': actual, 'kept_identical': identical,
                       'merged_published': len(published_merges),
                       'advanced_historical': len(historical_work),
                       'advanced_historical_index': len(historical_index),
                       'preserved_local': sum(work != entries.get(p) for p, work in observed.items()
                                              if p not in historical_work)}
+            if recorded:
+                result['local_bases_recorded'] = recorded
             if stale_reset:
                 # Index-only reset of lagging historical entries; working bytes unchanged.
                 result['reset_stale_index'] = len(stale_reset)
@@ -1064,7 +1178,7 @@ def unpublished_commits(repo, target):
     return commits
 
 
-def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', _publish_lock=None):
+def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', superseded=(), _publish_lock=None):
     """Publication remains successful when checkout adoption is refused."""
     events = []
     try:
@@ -1073,7 +1187,8 @@ def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin',
         repo = Path(git(repo, 'rev-parse', '--show-toplevel').stdout.decode().strip()).resolve()
         with publication_lock(repo, _publish_lock):
             pending = recover_pending(repo, branch, events)
-            result = _adopt(repo, branch, target, pending=pending, publish_local=publish_local, remote=remote)
+            result = _adopt(repo, branch, target, pending=pending, publish_local=publish_local, remote=remote,
+                            superseded=superseded)
             if events:
                 result['pending_events'] = events
             if pending:

@@ -9,10 +9,10 @@ import time
 
 from .adopt import (
     _object_preparation_deadline, adopt_checkout, fetch_missing_objects,
-    object_preparation_budget, publication_lock,
+    object_preparation_budget, publication_lock, read_local_bases,
 )
 from .profile import commit_message, profile
-from .transport import push as push_once, deterministic_race
+from .transport import push as push_once, deterministic_race, run_with_file_input
 
 def git(repo, *args, data=None, env=None, check=True):
     env = dict(os.environ if env is None else env, GIT_NO_LAZY_FETCH='1', GIT_LITERAL_PATHSPECS='1')
@@ -21,8 +21,8 @@ def git(repo, *args, data=None, env=None, check=True):
     if timeout <= 0:
         raise RuntimeError('object preparation exceeded 300-second total budget')
     try:
-        p = subprocess.run(['git', '-C', str(repo), *args], input=data, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=env, timeout=timeout)
+        p = run_with_file_input(['git', '-C', str(repo), *args], input_data=data,
+                                capture_output=True, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError('timed out waiting for git ' + ' '.join(args[:2]) +
                            ('; push outcome unknown, do not resend' if args[0] == 'push' else ''))
@@ -37,7 +37,15 @@ def merge(repo, td, ours, base, theirs, path):
         p.write_bytes(content)
     result = git(repo, 'merge-file', '-p', *(str(p) for p in paths), check=False)
     if result.returncode:
-        raise RuntimeError('merge conflict; use existing conflict route: ' + path)
+        # The publication scratch tree expires on return. Retain the actual inputs
+        # in a private sibling, never conflict markers in the shared checkout/index.
+        saved = Path(tempfile.mkdtemp(prefix='publish-conflict-', dir=Path(td).parent))
+        for name, data in (('ours', ours), ('base', base), ('theirs', theirs), ('merge-attempt', result.stdout)):
+            (saved / name).write_bytes(data)
+        raise RuntimeError(f'merge conflict: {path}. Compare ours/base/theirs and merge-attempt in {saved}; '
+                           'reapply only the owned edit to the current upstream file in a scratch '
+                           'source tree, then publish that path with --base and --source-root. '
+                           'No conflict markers were published.')
     return result.stdout
 
 
@@ -57,7 +65,7 @@ def parser(ap):
     return ap
 
 
-def publish(a):
+def publish(a, *, record_files=None):
     if not a.path and not a.delete:
         raise RuntimeError('at least one --path or --delete is required')
     if a.remote.startswith('-'):
@@ -113,6 +121,7 @@ def publish(a):
                     excluded.append(path)
             env = os.environ.copy()
             env['GIT_INDEX_FILE'] = str(Path(td) / 'index')
+            local_bases = {} if (a.base or a.source_root) else read_local_bases(repo)
             for attempt in range(4):
                 # Resolve before fetching; a later advance produces a deterministic NFF retry.
                 tip = git(repo, 'ls-remote', '--exit-code', a.remote, 'refs/heads/' + a.branch).stdout.split()[0].decode()
@@ -131,6 +140,7 @@ def publish(a):
                         required.update(entry[2].decode() for entry in (old_entry, upstream_entry)
                                         if entry and entry[0] in (b'100644', b'100755', b'120000'))
                     fetch_missing_objects(repo, required, remote=a.remote)
+                changed = []
                 for path, item in files.items():
                     old_entry, upstream_entry = entries[path]
                     if old_entry and upstream_entry and old_entry[0] != upstream_entry[0]:
@@ -141,6 +151,15 @@ def publish(a):
                             raise RuntimeError('refusing empty --path with nonempty base: ' + path +
                                                '; use --allow-empty for intentional empty content, --delete for deletion')
                     old = git(repo, 'show', f'{base}:{path}', '--', path, check=False)
+                    recorded = local_bases.get(path)
+                    if (recorded and old.returncode == 0 and old_entry
+                            and recorded.get('head') == old_entry[2].decode()):
+                        # Adoption kept these local bytes over a conflicting incoming change;
+                        # they derive from the recorded blob, not HEAD. Merging against HEAD
+                        # would silently revert the incoming change.
+                        old = git(repo, 'cat-file', 'blob', recorded['base'], check=False)
+                        if old.returncode:
+                            raise RuntimeError('recorded local base is missing; resolve conflict: ' + path)
                     upstream = git(repo, 'show', f'{tip}:{path}', '--', path, check=False)
                     if old.returncode and upstream.returncode == 0:
                         raise RuntimeError('upstream added path; resolve conflict: ' + path)
@@ -150,19 +169,30 @@ def publish(a):
                         if old.returncode or upstream.returncode or old.stdout != upstream.stdout:
                             raise RuntimeError('deletion requires the unchanged last version on remote: ' + path)
                         git(repo, 'update-index', '--force-remove', '--', path, env=env)
+                        changed.append(path)
                         continue
                     content, mode = item
                     if old.returncode == 0 and old.stdout != upstream.stdout:
                         content = merge(repo, td, content, old.stdout, upstream.stdout, path)
                     blob = git(repo, 'hash-object', '-w', '--stdin', data=content).stdout.decode().strip()
                     git(repo, 'update-index', '--add', '--cacheinfo', f'{mode},{blob},{path}', env=env)
-                # Every entry outside `files` comes unchanged from the remote tip, which holds its blobs;
-                # a blobless clone need not, and write-tree refused the tip's unfetched blobs.
+                    if not upstream_entry or (mode.encode(), blob.encode()) != (upstream_entry[0], upstream_entry[2]):
+                        changed.append(path)
+                message = commit_message(a.message)
+                if record_files is not None and changed:
+                    with object_preparation_budget(preparation_deadline):
+                        records = record_files(repo, a.remote, env, frozenset(files), changed, message)
+                    for path, (content, mode) in records.items():
+                        if settings.check_path:
+                            settings.check_path(path, lambda: content, committed=False)
+                        blob = git(repo, 'hash-object', '-w', '--stdin', data=content).stdout.decode().strip()
+                        git(repo, 'update-index', '--cacheinfo', f'{mode},{blob},{path}', env=env)
+                # Keep untouched remote entries without fetching their blobs in a blobless clone.
                 tree = git(repo, 'write-tree', '--missing-ok', env=env).stdout.decode().strip()
                 if tree == git(repo, 'rev-parse', tip + '^{tree}').stdout.decode().strip():
                     # Nothing differs from the remote tip: report it instead of pushing an empty commit.
                     return {'status': 'unchanged', 'base': tip, 'paths': list(files)}
-                commit = git(repo, 'commit-tree', tree, '-p', tip, '-m', commit_message(a.message)).stdout.decode().strip()
+                commit = git(repo, 'commit-tree', tree, '-p', tip, '-m', message).stdout.decode().strip()
                 push = push_once(repo, a.remote, commit, a.branch)
                 if push.returncode == 0:
                     break

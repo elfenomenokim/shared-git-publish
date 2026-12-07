@@ -18,7 +18,7 @@ import subprocess
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .profile import commit_message, profile
-from .transport import push as push_once, deterministic_race
+from .transport import push as push_once, deterministic_race, run_with_file_input
 
 
 def run_git(
@@ -30,12 +30,12 @@ def run_git(
 ) -> subprocess.CompletedProcess:
     if runner is not None:
         return runner(cmd, cwd=cwd, text=text, input_data=input_data)
-    return subprocess.run(
+    return run_with_file_input(
         cmd,
         cwd=cwd,
         capture_output=True,
         text=text,
-        input=input_data,
+        input_data=input_data,
         timeout=120,
     )
 

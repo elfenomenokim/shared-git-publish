@@ -2,6 +2,7 @@
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 from .profile import profile
@@ -10,6 +11,19 @@ TIMEOUT = 120
 SLOW_AFTER = 20
 SETTLE_SECONDS = 60
 SETTLE_POLL_SECONDS = 1.0
+
+
+def run_with_file_input(command, *, input_data=None, **kwargs):
+    if input_data is None:
+        return subprocess.run(command, **kwargs)
+    # macOS poll can report a full stdin pipe as writable. A blocking write
+    # then prevents communicate() from draining stdout or checking its timeout.
+    # Prepare the input before spawning Git so only output pipes need draining.
+    mode = 'w+t' if isinstance(input_data, str) else 'w+b'
+    with tempfile.TemporaryFile(mode=mode) as stdin:
+        stdin.write(input_data)
+        stdin.seek(0)
+        return subprocess.run(command, stdin=stdin, **kwargs)
 
 
 def _git(repo, *args, timeout=30):

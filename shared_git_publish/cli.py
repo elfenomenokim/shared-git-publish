@@ -45,14 +45,18 @@ def run_unit(args):
     return result
 
 
-def legacy_publish(argv=None):
+def legacy_publish(argv=None, *, record_files=None):
     parser = publish_parser(argparse.ArgumentParser(
         description='Publish owned working files without the shared index. Unstaged foreign edits cannot be distinguished.'))
+    if record_files is not None:
+        parser.add_argument('--no-record', action='store_true', help='Skip automatic CHANGELOG entries')
     args = parser.parse_args(argv)
     if not args.path and not args.delete:
         parser.error('at least one --path or --delete is required')
+    if getattr(args, 'no_record', False):
+        record_files = None
     try:
-        print(json.dumps(publish(args)))
+        print(json.dumps(publish(args, record_files=record_files)))
     except CLI_ERRORS as error:
         print(json.dumps({'status': 'error', 'error': str(error)}), file=sys.stderr)
         return 1
@@ -67,7 +71,7 @@ def legacy_unit(argv=None):
     return 0 if result['status'] in SUCCESSFUL_UNIT else 1
 
 
-def adopt_target(repo, target, remote):
+def adopt_target(repo, target, remote, superseded=()):
     resolved = git(repo, 'rev-parse', '--verify', '--end-of-options', target + '^{commit}', check=False)
     if resolved.returncode:
         return {'status': 'refused', 'reason': 'target does not resolve to a commit'}
@@ -75,7 +79,7 @@ def adopt_target(repo, target, remote):
     if branch.returncode:
         return {'status': 'skipped', 'reason': 'HEAD is detached'}
     result = adopt_checkout(repo, branch.stdout.decode().strip(), resolved.stdout.decode().strip(),
-                            publish_local=False, remote=remote)
+                            publish_local=False, remote=remote, superseded=superseded)
     if result['status'] == 'adopted' and result['head_before'] == result['head']:
         result['status'] = 'up_to_date'
     return result
@@ -92,11 +96,13 @@ def main(argv=None):
     adopt.add_argument('--repo', required=True)
     adopt.add_argument('--target', required=True)
     adopt.add_argument('--remote', default='origin', help='source of missing objects')
+    adopt.add_argument('--superseded', action='append', default=[], metavar='COMMIT',
+                       help='a raw local commit that a published commit replaced; counts as published (repeatable)')
     args = parser.parse_args(argv)
 
     if args.command == 'adopt':
         try:
-            result = adopt_target(args.repo, args.target, args.remote)
+            result = adopt_target(args.repo, args.target, args.remote, args.superseded)
         except CLI_ERRORS as error:
             result = {'status': 'refused', 'reason': str(error)}
         print(json.dumps({'schema_version': 1, 'adoption': result}))
