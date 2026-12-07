@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            python: "3.9"
+            python: "3.11"
           - os: ubuntu-latest
             python: "3.13"
           - os: macos-15-intel
@@ -24,10 +24,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install

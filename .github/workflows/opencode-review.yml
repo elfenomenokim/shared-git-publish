@@ -32,7 +32,7 @@ jobs:
             1) echo "value=$KEY_2" >> "$GITHUB_OUTPUT" ;;
             *) echo "value=$KEY_3" >> "$GITHUB_OUTPUT" ;;
           esac
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Git identity for the review action
