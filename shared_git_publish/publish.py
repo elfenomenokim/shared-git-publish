@@ -141,6 +141,7 @@ def publish(a, *, record_files=None):
                                         if entry and entry[0] in (b'100644', b'100755', b'120000'))
                     fetch_missing_objects(repo, required, remote=a.remote)
                 changed = []
+                text_changes = {}
                 for path, item in files.items():
                     old_entry, upstream_entry = entries[path]
                     if old_entry and upstream_entry and old_entry[0] != upstream_entry[0]:
@@ -170,6 +171,8 @@ def publish(a, *, record_files=None):
                             raise RuntimeError('deletion requires the unchanged last version on remote: ' + path)
                         git(repo, 'update-index', '--force-remove', '--', path, env=env)
                         changed.append(path)
+                        if settings.check_working_changes:
+                            text_changes[path] = (upstream.stdout, None)
                         continue
                     content, mode = item
                     if old.returncode == 0 and old.stdout != upstream.stdout:
@@ -178,6 +181,11 @@ def publish(a, *, record_files=None):
                     git(repo, 'update-index', '--add', '--cacheinfo', f'{mode},{blob},{path}', env=env)
                     if not upstream_entry or (mode.encode(), blob.encode()) != (upstream_entry[0], upstream_entry[2]):
                         changed.append(path)
+                        if settings.check_working_changes:
+                            text_changes[path] = (upstream.stdout, content)
+                if settings.check_working_changes and text_changes:
+                    with object_preparation_budget(preparation_deadline):
+                        settings.check_working_changes(repo, tip, a.remote, text_changes)
                 message = commit_message(a.message)
                 if record_files is not None and changed:
                     with object_preparation_budget(preparation_deadline):

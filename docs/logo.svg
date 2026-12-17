@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="shared-git-publish: one of two working lines published to the remote">
+  <rect width="96" height="96" rx="20" fill="#E8F5EE"/>
+  <g fill="none" stroke="#15803D" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M48 74V24M35 37l13-13 13 13"/>
+    <path d="M26 72v-4a14 14 0 0 1 14-14h8"/>
+  </g>
+  <g fill="none" stroke="#86BFA0" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M70 74V56"/>
+  </g>
+  <circle cx="26" cy="74" r="6" fill="#15803D"/>
+  <circle cx="48" cy="74" r="6" fill="#15803D"/>
+  <circle cx="70" cy="74" r="6" fill="#86BFA0"/>
+  <circle cx="70" cy="55" r="6" fill="#86BFA0"/>
+</svg>

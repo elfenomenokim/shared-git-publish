@@ -266,7 +266,7 @@ def publication_lock(repo, held=None):
             yield lock
 
 
-def index_entries(repo, env=None, paths=None):
+def index_entries(repo, env=None, paths=None, *, skip_worktree=None):
     selected = None if paths is None else set(paths)
     batches = [()]
     if selected is not None:
@@ -285,7 +285,8 @@ def index_entries(repo, env=None, paths=None):
             batches.append(batch)
     entries = {}
     for batch in batches:
-        rows = git(repo, '--literal-pathspecs', 'ls-files', '-s', '-z', '--', *batch, env=env).stdout
+        tags = ['-t'] if skip_worktree is not None else []
+        rows = git(repo, '--literal-pathspecs', 'ls-files', '-s', '-z', *tags, '--', *batch, env=env).stdout
         for item in rows.split(b'\0'):
             if not item:
                 continue
@@ -294,6 +295,10 @@ def index_entries(repo, env=None, paths=None):
             # Git's literal pathspec also matches children of a named directory.
             if selected is not None and path not in selected:
                 continue
+            if skip_worktree is not None:
+                tag, meta = meta.split(b' ', 1)
+                if tag == b'S':
+                    skip_worktree.add(path)
             mode, oid, stage = meta.decode().split()
             if stage != '0':
                 raise RuntimeError('unresolved index stages')
@@ -694,7 +699,7 @@ def superseded_by(repo, head, target):
         return git(repo, 'apply', '--cached', '--reverse', '--check', '-', env=env, data=patch, check=False).returncode == 0
 
 
-def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin', superseded=()):
+def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin', superseded=(), ff_only=False):
     repo = Path(git(repo, 'rev-parse', '--show-toplevel').stdout.decode().strip()).resolve()
     current = git(repo, 'symbolic-ref', '--short', '-q', 'HEAD', check=False)
     if current.returncode or current.stdout.decode().strip() != branch:
@@ -718,6 +723,8 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
     preparation_deadline = time.monotonic() + 300
     fetched_objects = prepare_adoption_objects(repo, head, target, remote=remote, deadline=preparation_deadline)
     if git(repo, 'merge-base', '--is-ancestor', head, target, check=False).returncode:
+        if ff_only:
+            return {'status': 'skipped', 'head': head, 'reason': 'not a fast-forward: local commits'}
         cherries = git(repo, 'cherry', target, head).stdout.decode().splitlines()
         # A caller may name raw local commits that a later published commit replaced (the lead read both): they count
         # as published. Original HEAD and index stay under refs/feno-align/, so the named commits remain recoverable.
@@ -759,6 +766,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             raw = git(repo, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', head, target, '--', '.').stdout.split(b'\0')
             plan = []
             observed = {}
+            raw_head_matches = {}
             refresh_paths = []
             identical = 0
             identical_untracked = {}
@@ -772,8 +780,10 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 path = os.fsdecode(raw[n + 1])
                 changes.append((path, None if old == zero else (om, old),
                                 None if new == zero else (nm, new)))
-            entries = {path: (mode.encode(), oid.encode()) for path, (mode, oid) in
-                       index_entries(repo, env, paths=[path for path, _, _ in changes]).items()}
+            skip_worktree = set() if ff_only else None
+            selected = index_entries(repo, env, paths=[path for path, _, _ in changes],
+                                     skip_worktree=skip_worktree)
+            entries = {path: (mode.encode(), oid.encode()) for path, (mode, oid) in selected.items()}
             # If the working tree already contains the incoming link, its old
             # tracked children are shadowed by that link, not real deletions.
             shadowed = set()
@@ -792,7 +802,9 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             published_merges = {}
             conflict_bases = {}
             local_bases = read_local_bases(repo)
-            for path, before, after in changes:
+            # An unattended ff-only caller never reconciles local or historical
+            # edits, even if an ordinary publication could merge them cleanly.
+            for path, before, after in (() if ff_only else changes):
                 staged = entries.get(path)
                 if (staged == before and before and after
                         and before[0] in (b'100644', b'100755') and before[0] == after[0]):
@@ -856,10 +868,44 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 # Cacheinfo entries carry no stat data; a plain merge then refuses them as
                 # not-uptodate. Refresh only where the disk still matches the reset entry.
                 git(repo, 'update-index', '--refresh', '--', *stale_reset, env=env, check=False)
+            blocking = []
             for path, before, after in changes:
                 staged = entries.get(path)
                 actual = work_entry(repo, path, shadowed, path in incoming_directories)
                 observed[path] = actual
+                if ff_only:
+                    # Only align a tracked deploy already at the exact incoming
+                    # mode/blob. In particular, never stage an untracked overlay,
+                    # discard a staged intermediate or use the read-tree fallback.
+                    # Missing skip-worktree entries are not local deletions.
+                    # Let Git update the sparse index without materializing them.
+                    if staged == before and actual is None and path in skip_worktree:
+                        continue
+                    if staged == before and actual == before:
+                        if before is not None:
+                            refresh_paths.append(path)
+                    elif (before and after and staged in (before, after) and actual == after
+                          and raw_work(repo, path).get('oid') == after[1].decode()):
+                        identical += 1
+                        if staged != after:
+                            plan.append((True, after[0] + b' ' + after[1] + b'\t' + os.fsencode(path) + b'\0'))
+                    elif (before and after and staged == before and actual
+                          and before[0] in (b'100644', b'100755')
+                          and before[0] == after[0] == actual[0]
+                          and before[1] != after[1]):
+                        # The publisher writes literal bytes. With autocrlf=input
+                        # a tracked CRLF blob can hash differently under --path
+                        # even when disk, HEAD and index are identical. Never
+                        # normalize an actual edit or stage the filtered value.
+                        raw = raw_work(repo, path)
+                        if raw == {'kind': 'file', 'mode': before[0].decode(), 'oid': before[1].decode()}:
+                            raw_head_matches[path] = raw
+                            refresh_paths.append(path)
+                        else:
+                            blocking.append(path)
+                    else:
+                        blocking.append(path)
+                    continue
                 if path in published_merges:
                     mode, blob = after
                     plan.append((True, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
@@ -924,6 +970,9 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 identical += work == after
                 mode, blob = after if after else (b'0', zero)
                 plan.append((after is not None, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
+            if blocking:
+                return {'status': 'refused', 'head': head, 'reason': 'dirty tree overlaps incoming changes',
+                        'blocking': blocking}
             if plan:
                 # File/directory transitions require removing old children or
                 # parent entries before installing the incoming counterpart.
@@ -972,6 +1021,8 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             if any(work_entry(repo, p, shadowed, p in incoming_directories) != entry
                    for p, entry in observed.items()):
                 raise RuntimeError('working files changed during adoption rehearsal')
+            if any(raw_work(repo, p) != entry for p, entry in raw_head_matches.items()):
+                raise RuntimeError('working bytes changed during adoption rehearsal')
             prepared = copy.read_bytes()
             transaction = None
             backup_ref = head_backup_ref = None
@@ -1001,7 +1052,8 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                             recover_pending(repo, branch, pending_ref=transaction['ref'])
                         raise
             else:
-                merged = git(repo, 'merge', '--ff-only', '--no-overwrite-ignore', target, check=False)
+                options = ['--no-autostash'] if ff_only else []
+                merged = git(repo, 'merge', '--ff-only', '--no-overwrite-ignore', *options, target, check=False)
             if merged.returncode:
                 # A refusal must not leave the preparatory index edits behind.
                 with held_index_lock(index) as (lock2, replace_index2):
@@ -1178,17 +1230,20 @@ def unpublished_commits(repo, target):
     return commits
 
 
-def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', superseded=(), _publish_lock=None):
-    """Publication remains successful when checkout adoption is refused."""
+def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', superseded=(), _publish_lock=None,
+                   ff_only=False):
+    """ff_only permits only a fast-forward and exact tracked deploys, never recovery or local publication."""
     events = []
     try:
         if not target:
             return {'status': 'skipped', 'reason': 'no published tip'}
         repo = Path(git(repo, 'rev-parse', '--show-toplevel').stdout.decode().strip()).resolve()
         with publication_lock(repo, _publish_lock):
-            pending = recover_pending(repo, branch, events)
+            if ff_only and git(repo, 'for-each-ref', '--count=1', pending_prefix()).stdout:
+                raise RuntimeError('pending adoption requires recovery before fast-forward')
+            pending = [] if ff_only else recover_pending(repo, branch, events)
             result = _adopt(repo, branch, target, pending=pending, publish_local=publish_local, remote=remote,
-                            superseded=superseded)
+                            superseded=superseded, ff_only=ff_only)
             if events:
                 result['pending_events'] = events
             if pending:
@@ -1217,7 +1272,7 @@ def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin',
             pass
         return result
     # A transaction already pruned against the frozen target during its cap check.
-    if 'index_backup_ref' in result:
+    if ff_only or 'index_backup_ref' in result:
         return result
     try:
         pruned = prune_backup_refs(repo, target=result.get('head') or target)

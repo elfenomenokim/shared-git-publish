@@ -18,6 +18,7 @@ class Profile:
     publish_local_on_adopt: bool = False
     check_repo: Optional[Callable] = None
     check_path: Optional[Callable] = None
+    check_working_changes: Optional[Callable] = None
     format_message: Optional[Callable] = None
     receive_pack: Optional[Callable] = None
     slow_snapshot: Optional[Callable] = None

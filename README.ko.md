@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/logo.svg" width="96" height="96" alt="작업 줄기 둘 가운데 하나를 원격에 올리는 아이콘">
+
 # shared-git-publish
 
 공유 Git 체크아웃에서 지정한 작업을 푸시하고, 로컬 변경을 보존하며 체크아웃을 갱신합니다.
@@ -8,9 +10,16 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[설치](#설치) · [빠른 시작](#빠른-시작) · [명령](#명령) · [제한](#제한)
+[설치](#설치) · [빠른 시작](#빠른-시작) · [왜 필요한가](#왜-필요한가) · [명령](#명령) · [제한](#제한)
 
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/dark.gif">
+    <img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/light.gif" width="900" alt="한 체크아웃에서 파일 두 개를 고친 뒤 note.txt만 원격에 올리고, api.py 수정은 그대로 남습니다">
+  </picture>
+</p>
 
 ## 설치
 
@@ -35,10 +44,16 @@ $ shared-git-publish publish-commit --repo work --tip HEAD --path note.txt --no-
 ["up_to_date","skipped"]
 ```
 
-작업자마다 인덱스가 필요하면 같은 저장소에 Git worktree를 만들 수 있습니다.
-Jujutsu는 작업 복사본을 커밋으로 기록하고 작업 공간을 나눕니다. GitButler는
-여러 브랜치를 병렬이나 스택으로 관리합니다. 이 도구는 Git 인덱스와 원격 저장소를
-그대로 쓰는 공유 체크아웃에서 지정한 작업을 푸시합니다. [Git worktree](https://git-scm.com/docs/git-worktree) · [Jujutsu 작업 복사본](https://docs.jj-vcs.dev/latest/working-copy/) · [GitButler](https://gitbutler.com/)
+## 왜 필요한가
+
+여러 사람이나 코딩 에이전트가 체크아웃 하나를 함께 고치면 Git 인덱스도 하나를 같이 씁니다. 그냥 `git commit`을 하면 다른 사람이 스테이징한 내용까지 들어가고, 누군가 고치고 있는 파일이 있으면 `git pull`이 멈춥니다. 이 도구는 지정한 경로만 별도 인덱스에 담아 원격 최신 커밋 위에 올린 다음 체크아웃을 갱신합니다. 지정하지 않은 수정은 그대로 두고, 갱신을 막는 파일이 있으면 덮어쓰지 않고 경로를 알려 줍니다.
+
+| | 이럴 때 고르세요 |
+| --- | --- |
+| shared-git-publish | 지금 쓰는 Git 인덱스와 원격 저장소 그대로, 체크아웃 하나에서 함께 작업할 때 |
+| [Git worktree](https://git-scm.com/docs/git-worktree) | 작업자마다 작업 디렉터리와 인덱스를 따로 둘 수 있을 때 |
+| [Jujutsu](https://docs.jj-vcs.dev/latest/working-copy/) | 작업 복사본을 커밋으로 기록하고 작업 공간을 나누고 싶을 때 |
+| [GitButler](https://gitbutler.com/) | 여러 브랜치를 병렬이나 스택으로 관리하고 싶을 때 |
 
 ## 명령
 

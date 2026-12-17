@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/logo.svg" width="96" height="96" alt="Two working lines, one of them published upward">
+
 # shared-git-publish
 
 Publish explicit Git work and advance shared checkouts while preserving local edits.
@@ -8,9 +10,16 @@ Publish explicit Git work and advance shared checkouts while preserving local ed
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Reference](#reference) · [Limits](#limits)
+[Install](#install) · [Quick start](#quick-start) · [Why](#why) · [Reference](#reference) · [Limits](#limits)
 
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/dark.gif">
+    <img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/light.gif" width="900" alt="Two files are edited in one checkout; note.txt is published to the remote while the edit to api.py stays in place">
+  </picture>
+</p>
 
 ## Install
 
@@ -35,11 +44,16 @@ $ shared-git-publish publish-commit --repo work --tip HEAD --path note.txt --no-
 ["up_to_date","skipped"]
 ```
 
-Use separate working trees when each writer needs an independent index. Git
-worktrees provide that isolation in one repository. Jujutsu snapshots its
-working copy as a commit and supports separate workspaces. GitButler organizes
-parallel and stacked branches. This tool handles explicit publication from a
-shared checkout with the existing Git index and remote. [Git worktree](https://git-scm.com/docs/git-worktree) · [Jujutsu working copy](https://docs.jj-vcs.dev/latest/working-copy/) · [GitButler](https://gitbutler.com/)
+## Why
+
+Several people or coding agents editing one checkout share one index. A plain `git commit` takes whatever another writer had staged, and `git pull` stops on a file someone is still editing. This tool builds the commit in a private index from the paths you name, pushes it onto the remote tip, then advances the checkout. Edits it was not given stay where they are, and it reports the paths that stop it instead of overwriting them.
+
+| | Choose it when |
+| --- | --- |
+| shared-git-publish | writers stay in one checkout with the Git index and remote you already have |
+| [Git worktree](https://git-scm.com/docs/git-worktree) | each writer can have a separate working tree and index |
+| [Jujutsu](https://docs.jj-vcs.dev/latest/working-copy/) | you want the working copy recorded as a commit, with separate workspaces |
+| [GitButler](https://gitbutler.com/) | you want to arrange parallel and stacked branches |
 
 ## Reference
 
