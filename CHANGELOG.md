@@ -17,7 +17,7 @@
 - `adopt` advances past untracked files that are byte-identical to the incoming ones and past
   tracked CRLF files that the incoming commit deletes.
 
-## 0.1.0 - 2026-12-17
+## 0.1.0 - 2026-11-23
 
 ### Added
 
