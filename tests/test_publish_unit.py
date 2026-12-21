@@ -803,10 +803,13 @@ class BackupRefRetentionTests(unittest.TestCase):
 
     def test_adoption_success_is_not_changed_by_prune_exception(self):
         from shared_git_publish import adopt as adoption
+        self.run_git('update-ref', 'refs/heads/main', self.head)
         for error in (RuntimeError('listing failed'), UnicodeError('invalid subject')):
-            with patch.object(adoption, '_adopt', return_value={'status': 'adopted', 'head': self.head}), \
-                 patch.object(adoption, 'prune_backup_refs', side_effect=error):
-                self.assertEqual(adoption.adopt_checkout(self.repo, 'main', self.head)['status'], 'adopted')
+            with patch.object(adoption, 'prune_backup_refs', side_effect=error) as prune:
+                result = adoption.adopt_checkout(self.repo, 'main', self.head)
+                self.assertEqual(result['status'], 'adopted', result)
+                self.assertEqual(result['preserved_paths'], [])
+                prune.assert_called_once()
 
     def test_frozen_target_used_without_origin_tracking_ref(self):
         from shared_git_publish.adopt import prune_backup_refs

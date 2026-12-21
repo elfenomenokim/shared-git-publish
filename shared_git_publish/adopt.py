@@ -157,13 +157,27 @@ def runtime_data_path(path):
                    for suffix in Path(path).suffixes))
 
 
-def committed_ancestor_entry(repo, target, path, entry):
-    """Whether exact mode and bytes occur in the incoming path history."""
+def committed_ancestor_entry(repo, target, path, entry, *, working_outputs=None):
+    """Require literal path history. Only an unstaged workspace file may vary mode/EOL."""
     if not entry or entry[0] not in (b'100644', b'100755', b'120000'):
         return False
-    # Runtime data may be rewritten by a live job to bytes that coincidentally
-    # match history. Preserve those bytes rather than treating them as lag.
-    if runtime_data_path(path):
+    variants = {entry}
+    if working_outputs is not None and entry[0] != b'120000':
+        if working_outputs(path):
+            return False
+        # Compare unfiltered bytes, never arbitrary clean-filter output. Do not
+        # equate whitespace, a missing final newline or binary content.
+        data = (repo / path).read_bytes()
+        if git(repo, 'hash-object', '--stdin', data=data).stdout.strip() != entry[1]:
+            raise BlockedPath('working bytes changed during history check', path)
+        blobs = {entry[1]}
+        if b'\0' not in data and b'\n' in data:
+            lf = data.replace(b'\r\n', b'\n')
+            for version in (lf, lf.replace(b'\n', b'\r\n')):
+                if version != data:
+                    blobs.add(git(repo, 'hash-object', '--stdin', data=version).stdout.strip())
+        variants = {(mode, blob) for mode in (b'100644', b'100755') for blob in blobs}
+    elif runtime_data_path(path):
         return False
     history = git(repo, 'log', '--format=', '--raw', '--no-abbrev', '--no-renames',
                   target, '--', ':(literal)' + path).stdout
@@ -172,7 +186,7 @@ def committed_ancestor_entry(repo, target, path, entry):
         if not meta.startswith(b':'):
             continue
         fields = meta[1:].split()
-        if len(fields) >= 5 and (entry == (fields[0], fields[2]) or entry == (fields[1], fields[3])):
+        if len(fields) >= 5 and any((fields[i], fields[i + 2]) in variants for i in (0, 1)):
             return True
     return False
 
@@ -226,21 +240,21 @@ def write_local_bases(repo, bases):
 def record_local_bases(repo, target, conflicts):
     """Keep each conflicting local edit's true base; drop entries whose bytes now equal HEAD."""
     bases = read_local_bases(repo)
+    previous = bases.copy()
     for path, (before, after) in conflicts.items():
         earlier = bases.get(path)
         # A chain of adoptions keeps the first base: the bytes still derive from it.
         base = earlier['base'] if earlier and earlier.get('head') == before else before
         bases[path] = {'base': base, 'head': after}
     for path in list(bases):
-        head_entry = git(repo, 'ls-tree', target, '--', path).stdout.split()
-        repo_path = Path(repo) / path
-        if (not head_entry or not repo_path.is_file()
-                or git(repo, 'hash-object', '--', path).stdout.decode().strip() == head_entry[2].decode()):
+        head_entry = git(repo, '--literal-pathspecs', 'ls-tree', target, '--', path).stdout.split()
+        head = head_entry[2].decode() if head_entry else None
+        work = raw_work(repo, path)
+        if work['kind'] != 'file' or work['oid'] == head or bases[path].get('head') != head:
             bases.pop(path)
-        elif path not in conflicts and bases[path].get('head') != head_entry[2].decode():
-            bases.pop(path)  # HEAD moved past the record without a fresh conflict: stale.
-    write_local_bases(repo, bases)
-    return sorted(conflicts)
+    if bases != previous:
+        write_local_bases(repo, bases)
+    return bases
 
 
 def pending_prefix():
@@ -766,10 +780,10 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             raw = git(repo, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', head, target, '--', '.').stdout.split(b'\0')
             plan = []
             observed = {}
-            raw_head_matches = {}
+            raw_observed = {}
             refresh_paths = []
             identical = 0
-            identical_untracked = {}
+            disk_baseline = {}
             local_additions = set()
             historical_work = {}
             historical_index = set()
@@ -793,7 +807,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                         shadowed.add(path)
             incoming = {path for path, before, after in changes if after is not None}
             incoming_directories = {path for path, before, after in changes
-                                    if before and before[0] == b'120000' and after is None
+                                    if before and (ff_only or before[0] == b'120000') and after is None
                                     and any(child.startswith(path + '/') for child in incoming)}
             # A historical staged entry usually needs only an index reset. If both
             # layers differ and the working bytes are new, use the staged base to
@@ -802,8 +816,9 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             published_merges = {}
             conflict_bases = {}
             local_bases = read_local_bases(repo)
-            # An unattended ff-only caller never reconciles local or historical
-            # edits, even if an ordinary publication could merge them cleanly.
+            outputs = profile.get().workspace_outputs
+            outputs = outputs(repo) if outputs else None
+            # An unattended caller never merges working bytes or reconciles staged edits.
             for path, before, after in (() if ff_only else changes):
                 staged = entries.get(path)
                 if (staged == before and before and after
@@ -819,16 +834,16 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                     if work and work not in (before, after):
                         working = raw_work(repo, path, save=True)
                         raw_entry = (work[0], working['oid'].encode()) if 'oid' in working else None
-                        if not committed_ancestor_entry(repo, target, path, raw_entry):
+                        if not committed_ancestor_entry(repo, target, path, raw_entry, working_outputs=outputs):
                             if working['kind'] != 'file' or work[0] != before[0]:
                                 raise BlockedPath('incoming change overlaps local work of another type', path)
                             recorded = local_bases.get(path) or {}
                             # A conflict kept earlier still derives from its recorded base.
                             origin = ((before[0], recorded['base'].encode())
-                                      if recorded.get('head') == before[1].decode() else before)
+                                      if recorded.get('base') and recorded.get('head') == before[1].decode() else before)
                             try:
-                                if runtime_data_path(path):
-                                    raise BlockedPath('runtime data is never merged in place', path)
+                                if runtime_data_path(path) or (outputs and (outputs(path) or recorded)):
+                                    raise BlockedPath('live or previously preserved work is never merged in place', path)
                                 published_merges[path] = merge_published_work(repo, path, origin, after, working, td)
                             except BlockedPath:
                                 # Keep the local bytes on disk (adoption never refuses over peer
@@ -871,41 +886,52 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             blocking = []
             for path, before, after in changes:
                 staged = entries.get(path)
-                actual = work_entry(repo, path, shadowed, path in incoming_directories)
-                observed[path] = actual
                 if ff_only:
-                    # Only align a tracked deploy already at the exact incoming
-                    # mode/blob. In particular, never stage an untracked overlay,
-                    # discard a staged intermediate or use the read-tree fallback.
-                    # Missing skip-worktree entries are not local deletions.
-                    # Let Git update the sparse index without materializing them.
-                    if staged == before and actual is None and path in skip_worktree:
+                    # Compare the same literal mode/blob to HEAD and target.
+                    # Clean filters can both hide real changes and disguise a
+                    # literal CRLF match. An intermediate index is still work.
+                    disk = raw_observed[path] = raw_work(repo, path)
+                    kind = disk['kind']
+                    if kind in ('file', 'symlink'):
+                        mode = b'120000' if kind == 'symlink' else disk['mode'].encode()
+                        actual = (mode, disk['oid'].encode())
+                    elif (kind == 'absent'
+                          or (kind == 'shadowed' and any(path.startswith(p + '/') for p in shadowed))
+                          or (kind == 'directory' and path in incoming_directories)):
+                        actual = None
+                    else:
+                        blocking.append(path)
                         continue
+                    observed[path] = actual
                     if staged == before and actual == before:
                         if before is not None:
                             refresh_paths.append(path)
-                    elif (before and after and staged in (before, after) and actual == after
-                          and raw_work(repo, path).get('oid') == after[1].decode()):
+                    elif staged == before and kind == 'absent' and path in skip_worktree:
+                        # Let Git advance a sparse entry without materializing it.
+                        continue
+                    elif staged in (before, after) and actual == after:
                         identical += 1
+                        disk_baseline[path] = after
                         if staged != after:
-                            plan.append((True, after[0] + b' ' + after[1] + b'\t' + os.fsencode(path) + b'\0'))
-                    elif (before and after and staged == before and actual
-                          and before[0] in (b'100644', b'100755')
-                          and before[0] == after[0] == actual[0]
-                          and before[1] != after[1]):
-                        # The publisher writes literal bytes. With autocrlf=input
-                        # a tracked CRLF blob can hash differently under --path
-                        # even when disk, HEAD and index are identical. Never
-                        # normalize an actual edit or stage the filtered value.
-                        raw = raw_work(repo, path)
-                        if raw == {'kind': 'file', 'mode': before[0].decode(), 'oid': before[1].decode()}:
-                            raw_head_matches[path] = raw
-                            refresh_paths.append(path)
+                            mode, blob = after or (b'0', zero)
+                            plan.append((after is not None, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
+                    elif (outputs and staged == before and kind == 'file' and path not in incoming_directories
+                          and all(not e or e[0] in (b'100644', b'100755') for e in (before, after))):
+                        # Reuse the rehearsed transition below. A historical copy
+                        # advances from its own index entry; a unique edit gets the
+                        # target in both trees, so read-tree never writes that file.
+                        if after and committed_ancestor_entry(repo, target, path, actual, working_outputs=outputs):
+                            entry = historical_work[path] = work_entry(repo, path)
                         else:
-                            blocking.append(path)
+                            entry = disk_baseline[path] = after
+                            conflict_bases[path] = (before and before[1].decode(), after and after[1].decode())
+                        mode, blob = entry or (b'0', zero)
+                        plan.append((entry is not None, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
                     else:
                         blocking.append(path)
                     continue
+                actual = work_entry(repo, path, shadowed, path in incoming_directories)
+                observed[path] = actual
                 if path in published_merges:
                     mode, blob = after
                     plan.append((True, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
@@ -932,7 +958,8 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 candidate = work is not None and work != after and (staged == after or work not in (before, after))
                 raw = raw_work(repo, path) if candidate else {}
                 raw_entry = (work[0], raw['oid'].encode()) if candidate and 'oid' in raw else None
-                proven_work = raw_entry and (committed_ancestor_entry(repo, target, path, raw_entry)
+                proven_work = raw_entry and (committed_ancestor_entry(
+                    repo, target, path, raw_entry, working_outputs=outputs if staged == before else None)
                     or (incoming_bytes_old_mode and raw_entry[1] == after[1]))
                 if proven_work and work != after and (work != before or staged == after):
                     historical_work[path] = work
@@ -958,7 +985,9 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                             if work[0] != after[0]:
                                 raise BlockedPath('incoming addition differs in type from untracked local path', path)
                             local_additions.add(path)
-                        identical_untracked[path] = after
+                            if outputs and work[0] in (b'100644', b'100755'):
+                                conflict_bases[path] = (None, after[1].decode())
+                        disk_baseline[path] = after
                 if staged == after or (staged == before and work == before):
                     if staged == before and staged is not None:
                         refresh_paths.append(path)
@@ -970,17 +999,24 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 identical += work == after
                 mode, blob = after if after else (b'0', zero)
                 plan.append((after is not None, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
-            if blocking:
-                return {'status': 'refused', 'head': head, 'reason': 'dirty tree overlaps incoming changes',
-                        'blocking': blocking}
-            if plan:
+            if plan and not blocking:
                 # File/directory transitions require removing old children or
                 # parent entries before installing the incoming counterpart.
                 git(repo, 'update-index', '--replace', '-z', '--index-info', env=env,
                     data=b''.join(item for _, item in sorted(plan, key=lambda item: item[0])))
+                if ff_only and any(entry and path not in entries for path, entry in disk_baseline.items()):
+                    # An exact addition can implicitly evict a staged parent
+                    # or child that is not in the incoming diff. Keep that work.
+                    original_paths = set(git(repo, 'ls-files', '-z').stdout.split(b'\0'))
+                    prepared_paths = set(git(repo, 'ls-files', '-z', env=env).stdout.split(b'\0'))
+                    deletions = {os.fsencode(path) for path, entry in disk_baseline.items() if entry is None}
+                    blocking.extend(map(os.fsdecode, sorted(original_paths - prepared_paths - deletions)))
+            if blocking:
+                return {'status': 'refused', 'head': head, 'reason': 'dirty tree overlaps incoming changes',
+                        'blocking': blocking}
             if local_additions:
                 git(repo, 'update-index', '--add', '-z', '--index-info', env=env,
-                    data=b''.join(identical_untracked[path][0] + b' ' + identical_untracked[path][1]
+                    data=b''.join(disk_baseline[path][0] + b' ' + disk_baseline[path][1]
                                   + b'\t' + os.fsencode(path) + b'\0' for path in sorted(local_additions)))
             if historical_work:
                 # Cacheinfo entries have no stat data; refresh only the exact
@@ -994,21 +1030,23 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 # recreated since it was last seen in the original index.
                 refresh_index_paths(repo, refresh_paths, env)
             before_tree = head
-            if identical_untracked or historical_work:
+            if disk_baseline or historical_work:
                 # Build the transition baseline from bytes already on disk.
-                # Matching additions stay in place; committed stale copies are
-                # updated from their real historical content to the target.
+                # Exact overlaps stay in place, including paths whose parent
+                # changed type. Historical copies advance from their own base.
                 baseline_env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / 'baseline'))
                 git(repo, 'read-tree', head, env=baseline_env)
-                for path, (mode, blob) in {**identical_untracked, **historical_work}.items():
-                    git(repo, 'update-index', '--add', '--replace', '--cacheinfo',
-                        mode.decode() + ',' + blob.decode() + ',' + path, env=baseline_env)
+                baseline = {**disk_baseline, **historical_work}
+                git(repo, 'update-index', '--replace', '-z', '--index-info', env=baseline_env,
+                    data=b''.join((entry[0] + b' ' + entry[1] if entry else b'0 ' + zero)
+                                  + b'\t' + os.fsencode(path) + b'\0'
+                                  for path, entry in sorted(baseline.items(), key=lambda item: item[1] is not None)))
                 # HEAD's entries are exact even where a blobless sparse clone lacks the blob.
                 before_tree = git(repo, 'write-tree', '--missing-ok', env=baseline_env).stdout.decode().strip()
             # A plain modification-only transition whose index and working bytes both equal HEAD
             # cannot differ from the real fast-forward below (which refuses any overwrite), so the
             # 0.45 s dry-run two-tree read-tree is skipped there. Any other shape keeps it.
-            redundant = (not (plan or patch_equivalent or stale_reset or identical_untracked or historical_work
+            redundant = (not (plan or patch_equivalent or stale_reset or disk_baseline or historical_work
                               or local_additions or published_merges or shadowed or incoming_directories)
                          and all(before is not None and after is not None and before[0] == after[0]
                                  and before[0] in (b'100644', b'100755', b'120000')
@@ -1018,26 +1056,30 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 git(repo, 'read-tree', '-m', '-u', '-n', before_tree, target, env=env)
             if git(repo, 'rev-parse', 'HEAD').stdout.decode().strip() != head or index.read_bytes() != original:
                 raise RuntimeError('HEAD or index changed during adoption rehearsal')
-            if any(work_entry(repo, p, shadowed, p in incoming_directories) != entry
-                   for p, entry in observed.items()):
+            if ff_only:
+                changed = any(raw_work(repo, p) != entry for p, entry in raw_observed.items())
+            else:
+                changed = any(work_entry(repo, p, shadowed, p in incoming_directories) != entry
+                              for p, entry in observed.items())
+            if changed:
                 raise RuntimeError('working files changed during adoption rehearsal')
-            if any(raw_work(repo, p) != entry for p, entry in raw_head_matches.items()):
-                raise RuntimeError('working bytes changed during adoption rehearsal')
             prepared = copy.read_bytes()
             transaction = None
             backup_ref = head_backup_ref = None
-            if plan or patch_equivalent or stale_reset:
+            if plan or patch_equivalent or stale_reset or (ff_only and disk_baseline):
                 transaction = begin_transaction(repo, branch, head, target, index, original,
                                                 prepared, changes, incoming_directories, published_merges)
                 backup_ref, head_backup_ref = transaction['index_ref'], transaction['head_ref']
                 if (git(repo, 'rev-parse', 'HEAD').stdout.decode().strip() != head or index.read_bytes() != original
-                        or any(raw_work(repo, p) != row['before'] for p, row in transaction['paths'].items())):
+                        or any(raw_work(repo, p) != raw_observed.get(p, row['before'])
+                               or (ff_only and raw_observed[p] != row['before'])
+                               for p, row in transaction['paths'].items())):
                     raise RuntimeError('HEAD/index/working bytes changed while preserving pending ' + transaction['id'])
             lock.write_bytes(prepared)
             replace_index()
-            if patch_equivalent or identical_untracked or historical_work or published_merges:
-                # Use the rehearsed two-tree transition directly: merge would reject an
-                # identical untracked compatibility link over an old tracked directory.
+            if patch_equivalent or disk_baseline or historical_work or published_merges:
+                # Use the rehearsed baseline rather than asking merge to rediscover
+                # the changes already present on disk relative to the original HEAD.
                 merged = git(repo, 'read-tree', '-m', '-u', before_tree, target, check=False)
                 if merged.returncode == 0:
                     try:
@@ -1069,13 +1111,13 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 raise RuntimeError('HEAD changed after adoption' + ('; pending ' + transaction['id'] if transaction else ''))
             if transaction:
                 finish_transaction(repo, transaction)
-            recorded = record_local_bases(repo, target, conflict_bases)
+            bases = record_local_bases(repo, target, conflict_bases)
+            recorded = sorted(conflict_bases.keys() & bases.keys())
             result = {'status': 'adopted', 'head_before': head, 'head': actual, 'kept_identical': identical,
                       'merged_published': len(published_merges),
                       'advanced_historical': len(historical_work),
                       'advanced_historical_index': len(historical_index),
-                      'preserved_local': sum(work != entries.get(p) for p, work in observed.items()
-                                             if p not in historical_work)}
+                      'preserved_local': len(recorded), 'preserved_paths': sorted(bases)}
             if recorded:
                 result['local_bases_recorded'] = recorded
             if stale_reset:
@@ -1232,7 +1274,7 @@ def unpublished_commits(repo, target):
 
 def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', superseded=(), _publish_lock=None,
                    ff_only=False):
-    """ff_only permits only a fast-forward and exact tracked deploys, never recovery or local publication."""
+    """ff_only never recovers or publishes. Only an opted-in workspace carries unstaged files."""
     events = []
     try:
         if not target:
@@ -1244,6 +1286,8 @@ def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin',
             pending = [] if ff_only else recover_pending(repo, branch, events)
             result = _adopt(repo, branch, target, pending=pending, publish_local=publish_local, remote=remote,
                             superseded=superseded, ff_only=ff_only)
+            if result['status'] == 'adopted' and result['head'] == result['head_before']:
+                result['preserved_paths'] = sorted(record_local_bases(repo, result['head'], {}))
             if events:
                 result['pending_events'] = events
             if pending:

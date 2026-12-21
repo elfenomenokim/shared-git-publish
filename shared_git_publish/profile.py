@@ -24,6 +24,8 @@ class Profile:
     slow_snapshot: Optional[Callable] = None
     remote_checkout: Optional[Callable] = None
     flow_maps: Optional[Callable] = None
+    # Return a predicate for live output paths, or None for strict checkout rules.
+    workspace_outputs: Optional[Callable] = None
 
 
 profile = ContextVar('publication_profile', default=Profile())

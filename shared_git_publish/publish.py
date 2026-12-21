@@ -1,4 +1,5 @@
 """Publish owned working files without the shared index. Unstaged foreign edits cannot be distinguished."""
+import difflib
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ from .adopt import (
     _object_preparation_deadline, adopt_checkout, fetch_missing_objects,
     object_preparation_budget, publication_lock, read_local_bases,
 )
+from .ledger_merge import try_merge_diff3
 from .profile import commit_message, profile
 from .transport import push as push_once, deterministic_race, run_with_file_input
 
@@ -31,22 +33,102 @@ def git(repo, *args, data=None, env=None, check=True):
     return p
 
 
+def _fix_segment_typos(root, parts):
+    cur = root
+    rebuilt = []
+    fixed_any = False
+    for part in parts:
+        nxt = cur / part
+        if nxt.exists():
+            rebuilt.append(part)
+            cur = nxt
+            continue
+        if not cur.is_dir():
+            return None
+        try:
+            children = sorted(c.name for c in cur.iterdir())
+        except OSError:
+            return None
+        matches = difflib.get_close_matches(part, children, n=1, cutoff=0.6)
+        if not matches:
+            return None
+        rebuilt.append(matches[0])
+        cur = cur / matches[0]
+        fixed_any = True
+    if fixed_any and len(rebuilt) == len(parts) and cur.is_file():
+        return '/'.join(rebuilt)
+    return None
+
+
+def _suggest_missing_paths(repo, source_root, path):
+    """Suggest close existing repository paths for a typo or doubled-prefix path."""
+    suggestions = []
+    # 1. Embedded absolute path (e.g. "proj//Users/.../agents-workspace/docs/a.md").
+    repo_str = str(repo).rstrip('/')
+    if repo_str + '/' in path:
+        head, tail = path.split(repo_str + '/', 1)
+        head = head.rstrip('/')
+        tail = tail.lstrip('/')
+        for cand in (tail, f'{head}/{tail}' if head else ''):
+            if cand and ((source_root / cand).is_file() or (repo / cand).is_file()):
+                suggestions.append(cand)
+    # 2. Doubled prefix (e.g. "A/B/C/A/B/C/docs/x.md" or "A/B/C/0_my_data/...").
+    parts = [p for p in Path(path).parts if p and p != '.']
+    for i in range(1, len(parts)):
+        candidate = '/'.join(parts[i:])
+        if candidate != path and ((source_root / candidate).is_file() or (repo / candidate).is_file()):
+            suggestions.append(candidate)
+            break
+    # 3. Walk parent segments and fix a single segment typo (e.g. 0_my_data -> 00_my_data, ocs -> docs, pps -> apps).
+    if not suggestions and parts:
+        base = source_root if source_root != repo else repo
+        for root in dict.fromkeys((base, repo)):
+            fixed = _fix_segment_typos(root, parts)
+            if fixed:
+                suggestions.append(fixed)
+                break
+            # Also handle doubled prefix combined with a typo (e.g. "proj/0_my_data/.../proj/docs/x.md").
+            for i in range(1, len(parts)):
+                if difflib.get_close_matches(parts[i], [parts[0]], n=1, cutoff=0.75):
+                    fixed = _fix_segment_typos(root, parts[i:])
+                    if fixed:
+                        suggestions.append(fixed)
+                        break
+            if suggestions:
+                break
+    # 4. Bounded tracked-file basename match as a last resort.
+    if not suggestions and parts:
+        target_name = parts[-1]
+        listed = git(repo, 'ls-files', '--', f'*{target_name}', check=False).stdout.decode(errors='replace').splitlines()
+        same_base = [p for p in listed if Path(p).name == target_name]
+        if same_base:
+            close = difflib.get_close_matches(path, same_base, n=2, cutoff=0.65)
+            suggestions.extend(close or same_base[:2])
+    deduped = []
+    for s in suggestions:
+        if s != path and s not in deduped:
+            deduped.append(s)
+    return deduped[:3]
+
+
 def merge(repo, td, ours, base, theirs, path):
     paths = [Path(td) / name for name in ('ours', 'base', 'theirs')]
     for p, content in zip(paths, (ours, base, theirs)):
         p.write_bytes(content)
+    merged, preview = try_merge_diff3(repo, paths[0], paths[1], paths[2], path)
+    if merged is not None:
+        return merged
     result = git(repo, 'merge-file', '-p', *(str(p) for p in paths), check=False)
-    if result.returncode:
-        # The publication scratch tree expires on return. Retain the actual inputs
-        # in a private sibling, never conflict markers in the shared checkout/index.
-        saved = Path(tempfile.mkdtemp(prefix='publish-conflict-', dir=Path(td).parent))
-        for name, data in (('ours', ours), ('base', base), ('theirs', theirs), ('merge-attempt', result.stdout)):
-            (saved / name).write_bytes(data)
-        raise RuntimeError(f'merge conflict: {path}. Compare ours/base/theirs and merge-attempt in {saved}; '
-                           'reapply only the owned edit to the current upstream file in a scratch '
-                           'source tree, then publish that path with --base and --source-root. '
-                           'No conflict markers were published.')
-    return result.stdout
+    # The publication scratch tree expires on return. Retain the actual inputs
+    # in a private sibling, never conflict markers in the shared checkout/index.
+    saved = Path(tempfile.mkdtemp(prefix='publish-conflict-', dir=Path(td).parent))
+    for name, data in (('ours', ours), ('base', base), ('theirs', theirs), ('merge-attempt', result.stdout)):
+        (saved / name).write_bytes(data)
+    detail = f'\n{preview}' if preview else ''
+    raise RuntimeError(f'merge conflict: {path}. Compare ours/base/theirs and merge-attempt in {saved}; '
+                       'reapply only the owned edit to the current upstream file in a scratch '
+                       'source tree, then publish that path with --base and --source-root. '
+                       'No conflict markers were published.' + detail)
 
 
 def parser(ap):
@@ -80,8 +162,14 @@ def publish(a, *, record_files=None):
         settings.check_repo(str(repo))
     files = {}
     for path in a.path + a.delete:
-        if not path or path.startswith(('/', '-', ':')) or '..' in Path(path).parts or path in files:
-            raise RuntimeError('paths must be unique literal repository-relative files')
+        if not path or path.startswith(('-', ':')):
+            raise RuntimeError(f'invalid path: {path!r}')
+        if path.startswith('/'):
+            raise RuntimeError(f'path must be repository-relative (got absolute path): {path}')
+        if '..' in Path(path).parts:
+            raise RuntimeError(f'path escapes repository: {path}')
+        if path in files:
+            raise RuntimeError(f'duplicate path: {path}')
         f = repo / path
         if not f.resolve().is_relative_to(repo) or f.is_symlink():
             raise RuntimeError('path must be inside repository and not a symlink: ' + path)
@@ -95,8 +183,12 @@ def publish(a, *, record_files=None):
             source_file = source_root / path
             if not source_file.resolve().is_relative_to(source_root) or source_file.is_symlink():
                 raise RuntimeError('owned source must be inside source-root and not a symlink: ' + path)
+            if source_file.is_dir():
+                raise RuntimeError(f'path is a directory, not a file: {path}; pass individual files')
             if not source_file.is_file():
-                raise RuntimeError('working file is missing or not regular: ' + path)
+                suggestions = _suggest_missing_paths(repo, source_root, path)
+                hint = f'; did you mean: {", ".join(suggestions)}?' if suggestions else ''
+                raise RuntimeError(f'working file is missing or not regular: {path}{hint}')
             content = source_file.read_bytes()
         if settings.check_path:
             settings.check_path(path, lambda: content, committed=False)
@@ -153,6 +245,8 @@ def publish(a, *, record_files=None):
                                                '; use --allow-empty for intentional empty content, --delete for deletion')
                     old = git(repo, 'show', f'{base}:{path}', '--', path, check=False)
                     recorded = local_bases.get(path)
+                    if recorded and (recorded.get('base') is None or recorded.get('head') is None):
+                        raise RuntimeError('local work overlaps an upstream addition or deletion; resolve conflict: ' + path)
                     if (recorded and old.returncode == 0 and old_entry
                             and recorded.get('head') == old_entry[2].decode()):
                         # Adoption kept these local bytes over a conflicting incoming change;
@@ -185,7 +279,26 @@ def publish(a, *, record_files=None):
                             text_changes[path] = (upstream.stdout, content)
                 if settings.check_working_changes and text_changes:
                     with object_preparation_budget(preparation_deadline):
-                        settings.check_working_changes(repo, tip, a.remote, text_changes)
+                        patched = settings.check_working_changes(repo, tip, a.remote, text_changes)
+                    if isinstance(patched, dict):
+                        for p_path, p_bytes in patched.items():
+                            if p_path in files and files[p_path] is not None and files[p_path][0] != p_bytes:
+                                _, p_mode = files[p_path]
+                                files[p_path] = (p_bytes, p_mode)
+                                blob = git(repo, 'hash-object', '-w', '--stdin', data=p_bytes).stdout.decode().strip()
+                                git(repo, 'update-index', '--add', '--cacheinfo', f'{p_mode},{blob},{p_path}', env=env)
+                                target_file = source_root / p_path
+                                if target_file.is_file() and not target_file.is_symlink():
+                                    import shutil
+                                    fd, scratch = tempfile.mkstemp(prefix='.record-sweep-', dir=target_file.parent)
+                                    try:
+                                        with os.fdopen(fd, 'wb') as out:
+                                            out.write(p_bytes)
+                                        shutil.copymode(target_file, scratch)
+                                        os.replace(scratch, target_file)
+                                    finally:
+                                        if os.path.exists(scratch):
+                                            os.unlink(scratch)
                 message = commit_message(a.message)
                 if record_files is not None and changed:
                     with object_preparation_budget(preparation_deadline):

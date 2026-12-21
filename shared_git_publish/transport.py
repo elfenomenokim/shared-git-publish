@@ -50,6 +50,27 @@ def landed(repo, remote, branch, commit, observed):
     return _git(repo, 'merge-base', '--is-ancestor', commit, observed).returncode == 0
 
 
+def check_landed(repo, remote, branch, commit):
+    """Read-only remote check answering landed, not_landed, or unknown."""
+    try:
+        observed = remote_tip(repo, remote, branch)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {'status': 'unknown', 'target': commit, 'remote': None, 'error': str(exc)}
+    if observed is None:
+        return {'status': 'not_landed', 'target': commit, 'remote': None, 'error': None}
+    if landed(repo, remote, branch, commit, observed):
+        return {'status': 'landed', 'target': commit, 'remote': observed, 'error': None}
+    return {'status': 'not_landed', 'target': commit, 'remote': observed, 'error': None}
+
+
+def _is_hook_rejection(stderr):
+    """True when a local pre-push hook or server hook deterministically rejected before landing."""
+    return bool(re.search(
+        r'\[[^\]]+\]\s*BLOCKED:|pre-push hook|hook declined|error: failed to push some refs',
+        stderr,
+    )) and 'unexpected disconnect' not in stderr and 'sideband packet' not in stderr
+
+
 def deterministic_race(stdout, stderr):
     if any(re.fullmatch(r'!\t[^\t]+\t\[rejected\] \((?:fetch first|non-fast-forward)\)', line.strip())
            for line in stdout.splitlines()):
@@ -117,13 +138,15 @@ def push(repo, remote, commit, branch, *, timeout=TIMEOUT, slow_after=SLOW_AFTER
     if deterministic_race(text_out, text_err):
         return result
     elapsed = time.monotonic() - started
+    hook_rejected = (not expired and not truncated and elapsed < slow_after
+                     and _is_hook_rejection(text_err))
     # A killed/time-limited process or an answer with no Git status is not proof of failure.
     # Read the exact remote ref for a bounded settle window; never resend during that read.
     uncertain = (expired or truncated or elapsed >= slow_after
                  or not (text_out.strip() or text_err.strip()))
     observed = None
     settle_error = None
-    if uncertain:
+    if uncertain and not hook_rejected:
         settled, observed, settle_error = settle_remote(repo, remote, branch, commit, settle_seconds)
         if settled:
             result.returncode = 0
@@ -140,9 +163,18 @@ def push(repo, remote, commit, branch, *, timeout=TIMEOUT, slow_after=SLOW_AFTER
             settle_error = str(exc)
     # Preserve a hook or transport's own diagnostic alongside the settlement result.
     git_said = ' git_stderr=' + text_err.strip()[-800:] if text_err.strip() else ''
+    diag = ' diagnostic=' + diagnostic if diagnostic else ''
+    if observed is not None and settle_error is None:
+        if hook_rejected:
+            raise RuntimeError(
+                'push rejected before remote update (verdict=not_landed; reason=hook_rejected; '
+                f'target={commit} remote={observed}){diag}{git_said}')
+        raise RuntimeError(
+            f'push did not land (verdict=not_landed; target={commit} remote={observed}){diag}{git_said}')
     settled = ' settle_error=' + settle_error if settle_error else ''
-    raise RuntimeError('push outcome unconfirmed; do not resend; target=' + commit +
-                       ' remote=' + str(observed) + (' diagnostic=' + diagnostic if diagnostic else '') + git_said + settled)
+    raise RuntimeError(
+        'push outcome unconfirmed; do not resend (verdict=unknown; '
+        f'target={commit} remote={observed}){diag}{git_said}{settled}')
 
 
 def settle_remote(repo, remote, branch, commit, seconds=SETTLE_SECONDS):

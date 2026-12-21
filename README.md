@@ -75,6 +75,10 @@ The publish commands exit 0 on success or no change. A standalone `adopt`
 exits 0 when adopted or current, 2 when refused, and 3 when skipped. An
 unconfirmed push needs remote reconciliation before another attempt.
 
+On successful adoption, `adoption.preserved_paths` lists unresolved local
+edits with a recorded base, including those retained by earlier runs. The list
+is refreshed even when the checkout is already current.
+
 Adoption rehearses against a copy of the index. When it must retain staged
 intermediates, it writes backup refs under `refs/shared-git-publish/backup/`.
 Recognized automatic pairs expire after seven days. Pending recovery refs keep
