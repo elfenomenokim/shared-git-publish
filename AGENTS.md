@@ -3,10 +3,11 @@
 ## Set up for a user
 
 1. Run `uname -s`, `python3 --version`, and `git --version`. Use macOS or Linux,
-   Python 3.9 or newer, and Git 2.38 or newer. Check `command -v lsof` before
+   Python 3.9 or newer, and Git 2.38 or newer (2.45 in a partial clone). Check `command -v lsof` before
    testing recovery of stale index locks.
-2. In the source directory, run `python3 -m venv .venv` and
-   `.venv/bin/python -m pip install .`. Use a virtual environment.
+2. Run `python3 -m venv .venv` and
+   `.venv/bin/python -m pip install shared-git-publish`. Use a virtual environment.
+   In a source checkout, install `.` instead of the package name.
 3. For a real publication, the person needs to select the repository, remote,
    branch, and paths. When those are unspecified, ask “Which checkout, branch,
    and files should I publish?” Use their existing Git credentials.
@@ -24,8 +25,9 @@
 
 ## Working in the repo
 
-- `shared_git_publish/publish.py` builds a working-file publication in a private
-  index.
+- `shared_git_publish/publish.py` builds a working-file publication without the
+  shared index; `trees.py` rewrites only the directories above the named files.
+- `facts.py` keeps answers that cannot change during one publication.
 - `unit.py` handles already-committed tips.
 - `adopt.py` rehearses checkout advancement and recovers interrupted writes.
 - `transport.py` bounds each push and checks the remote after an ambiguous send.

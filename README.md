@@ -23,11 +23,18 @@ Publish explicit Git work and advance shared checkouts while preserving local ed
 
 ## Install
 
-From the source directory, run `pipx install .` or `uv tool install .`.
-In an activated virtual environment, run `python -m pip install .`.
+```sh
+uv tool install shared-git-publish
+```
 
-Use Git 2.38 or newer and Python 3.9 or newer. The package uses POSIX file locks.
-Install `lsof` to let it verify that an old index lock has no holder.
+`pipx install shared-git-publish` works too. In an activated virtual environment,
+run `python -m pip install shared-git-publish`.
+
+You need macOS or Linux, Git 2.38 or newer and Python 3.9 or newer. Install
+`lsof` to let the tool verify that an old index lock has no holder.
+
+If you used 0.2.0 on logs that can hold NUL bytes, read the
+[0.3.0 notes](https://github.com/elfenomenokim/shared-git-publish/blob/main/CHANGELOG.md#030---2026-12-24): it could publish such a log empty.
 
 ## Quick start
 
@@ -46,7 +53,7 @@ $ shared-git-publish publish-commit --repo work --tip HEAD --path note.txt --no-
 
 ## Why
 
-Several people or coding agents editing one checkout share one index. A plain `git commit` takes whatever another writer had staged, and `git pull` stops on a file someone is still editing. This tool builds the commit in a private index from the paths you name, pushes it onto the remote tip, then advances the checkout. Edits it was not given stay where they are, and it reports the paths that stop it instead of overwriting them.
+Several people or coding agents editing one checkout share one index. A plain `git commit` takes whatever another writer had staged, and `git pull` stops on a file someone is still editing. This tool builds the commit from the paths you name, on top of the remote tip and without the shared index. It pushes that commit, then advances the checkout. Edits it was not given stay where they are, and it reports the paths that stop it instead of overwriting them.
 
 | | Choose it when |
 | --- | --- |
@@ -59,7 +66,7 @@ Several people or coding agents editing one checkout share one index. A plain `g
 
 | Command | Effect |
 | --- | --- |
-| `publish --repo R --path P --message M` | Build a commit on the remote tip with a private index. Repeat `--path` for each working file. |
+| `publish --repo R --path P --message M` | Build a commit on the remote tip without touching the shared index. Repeat `--path` for each working file. |
 | `publish-commit --repo R --tip OID --path P` | Send the already-committed history leading to the tip. Repeat `--path` to name the unit's paths. Review the entire outgoing history before running this command. |
 | `adopt --repo R --target OID` | Advance the current branch to a locally resolvable commit. It can align patch-equivalent history and skips genuinely unpublished local commits. |
 
@@ -69,11 +76,21 @@ Both publish commands default to `--remote origin --branch main` and support
 remove a file whose base version is still on the remote. Use `--allow-empty`
 when an empty file is the intended replacement for a nonempty one.
 
-Read `publication.status` and `adoption.status` separately in schema version
-1. A publication can land even when the local checkout refuses to advance.
+When somebody else changed your file on the remote, `publish` merges both
+changes if they do not touch the same lines. In shared logs it also keeps
+entries that both sides added at the same place: changelogs, backlogs, a few
+similar Markdown files, daily notes and `*.jsonl`. Two edits of one entry are a
+conflict. A conflict sends nothing, and the error names the folder that holds
+all versions.
+
+Schema version 1 reports `publication.status` and `adoption.status`
+separately. A publication can land even when the local checkout refuses to advance.
 The publish commands exit 0 on success or no change. A standalone `adopt`
 exits 0 when adopted or current, 2 when refused, and 3 when skipped. An
 unconfirmed push needs remote reconciliation before another attempt.
+
+`adopt` skips a checkout that has unpublished local commits. If a published
+commit replaced one of them, name the old one with `--superseded COMMIT`.
 
 On successful adoption, `adoption.preserved_paths` lists unresolved local
 edits with a recorded base, including those retained by earlier runs. The list
@@ -90,7 +107,12 @@ A working-file publication cannot identify another writer's unstaged edits in
 the same file. Use a reviewed `--source-root` when edits overlap. Working-file
 publication accepts regular files and preserves their executable bit.
 Adoption can refuse overlapping edits, an active Git operation, or an index
-lock. The checkout holds those edits for you to resolve. The package has local
-macOS coverage and CI jobs for macOS and Linux.
+lock. The checkout holds those edits for you to resolve. A file with NUL bytes
+that both sides changed is always a conflict.
+
+CI runs the tests on macOS and Linux. On macOS we also ran them with Git 2.38.5
+and 2.43.7; only tests for partial clones fail there. In a partial clone
+(`git clone --filter=...`), use Git 2.45 or newer: with an older one, `adopt`
+can refuse.
 
 Run the local Git fixtures when contributing. [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

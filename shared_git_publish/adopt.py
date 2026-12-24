@@ -1,4 +1,5 @@
 """Fast-forward a shared checkout while retaining local work."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 import fcntl
 import re
@@ -15,8 +16,10 @@ import tempfile
 import time
 import uuid
 
+from . import facts
 from .profile import profile
 from .transport import run_with_file_input
+from .trees import read_batch
 
 
 _object_preparation_deadline = ContextVar('object_preparation_deadline', default=None)
@@ -33,6 +36,8 @@ def object_preparation_budget(deadline=None):
 
 
 def git(repo, *args, env=None, data=None, check=True):
+    if data is None and env is None and (known := facts.lookup(repo, args)):
+        return known
     env = dict(os.environ if env is None else env, GIT_NO_LAZY_FETCH='1')
     deadline = _object_preparation_deadline.get()
     timeout = 120 if deadline is None else min(120, deadline - time.monotonic())
@@ -117,7 +122,32 @@ def held_index_lock(index):
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
-def work_entry(repo, path, shadowed=(), allow_directory=False):
+def filtered_blobs(repo, paths):
+    """Store the clean-filtered bytes of these regular files with one Git process; path -> oid.
+
+    A path left out (missing, a link, below a link, an unusual name) is read by itself as before.
+    """
+    names, links = [], {}
+    for path in paths:
+        parents = [str(parent) for parent in Path(path).parents if str(parent) != '.']
+        for parent in parents:
+            if parent not in links:
+                links[parent] = (repo / parent).is_symlink()
+        try:
+            regular = stat.S_ISREG((repo / path).lstat().st_mode)
+        except OSError:
+            continue
+        if regular and '\n' not in path and not path.startswith('"') and not any(links[one] for one in parents):
+            names.append(path)
+    if len(names) < 2:
+        return {}
+    stored = git(repo, 'hash-object', '-w', '--stdin-paths', check=False,
+                 data=b''.join(os.fsencode(name) + b'\n' for name in names))
+    oids = stored.stdout.split()
+    return dict(zip(names, oids)) if stored.returncode == 0 and len(oids) == len(names) else {}
+
+
+def work_entry(repo, path, shadowed=(), allow_directory=False, blobs=None):
     # Never inspect through a verified incoming symlink as if its target were
     # a deleted child of the old directory.
     if any(path.startswith(parent + '/') for parent in shadowed):
@@ -142,7 +172,8 @@ def work_entry(repo, path, shadowed=(), allow_directory=False):
     # -w: this blob can enter the rehearsal index; with core.autocrlf=input the filtered
     # hash of a CRLF file is a new object, and an unwritten one made write-tree fail
     # ('invalid object') on 2026-11-17 for Windows benchmark outputs.
-    blob = git(repo, 'hash-object', '-w', '--path=' + path, '--stdin', data=file.read_bytes()).stdout.strip()
+    blob = (blobs or {}).get(path) or git(
+        repo, 'hash-object', '-w', '--path=' + path, '--stdin', data=file.read_bytes()).stdout.strip()
     executable = git(repo, 'config', '--bool', 'core.filemode', check=False).stdout.strip() != b'false'
     return (b'100755' if executable and mode & stat.S_IXUSR else b'100644'), blob
 
@@ -280,23 +311,26 @@ def publication_lock(repo, held=None):
             yield lock
 
 
+def path_batches(paths):
+    # ls-files accepts path arguments only. Leave room for the command and
+    # environment on checkouts with large incoming changes or long paths.
+    batches = []
+    batch, size = [], 0
+    for path in sorted(set(paths)):
+        cost = len(os.fsencode(path)) + 16
+        if batch and size + cost > 96 * 1024:
+            batches.append(batch)
+            batch, size = [], 0
+        batch.append(path)
+        size += cost
+    if batch:
+        batches.append(batch)
+    return batches
+
+
 def index_entries(repo, env=None, paths=None, *, skip_worktree=None):
     selected = None if paths is None else set(paths)
-    batches = [()]
-    if selected is not None:
-        # ls-files accepts path arguments only. Leave room for the command and
-        # environment on checkouts with large incoming changes or long paths.
-        batches = []
-        batch, size = [], 0
-        for path in sorted(selected):
-            cost = len(os.fsencode(path)) + 16
-            if batch and size + cost > 96 * 1024:
-                batches.append(batch)
-                batch, size = [], 0
-            batch.append(path)
-            size += cost
-        if batch:
-            batches.append(batch)
+    batches = [()] if selected is None else path_batches(selected)
     entries = {}
     for batch in batches:
         tags = ['-t'] if skip_worktree is not None else []
@@ -351,7 +385,9 @@ def raw_work(repo, path, save=False):
         oid = git(repo, *args, '--stdin', data=os.fsencode(os.readlink(file))).stdout.decode().strip()
     elif stat.S_ISREG(mode):
         kind = 'file'
-        oid = git(repo, *args, '--', path).stdout.decode().strip()  # Stream in Git, not Python.
+        # Only a stored object needs Git; the name of raw bytes is computed here, in pieces.
+        oid = None if save else facts.file_digest(file, git(repo, 'rev-parse', '--show-object-format').stdout.decode().strip())
+        oid = oid or git(repo, *args, '--', path).stdout.decode().strip()
     else:
         raise BlockedPath('unsupported working type', path)
     return {'kind': kind, 'mode': '100755' if mode & stat.S_IXUSR else '100644', 'oid': oid}
@@ -382,11 +418,44 @@ def target_fingerprint(repo, target, path, entry, directory=False):
                 source.wait()
 
 
+def target_fingerprints(repo, target, changes, directories):
+    """target_fingerprint for every (path, entry): ordinary files through one Git process."""
+    found = {path: target_fingerprint(repo, target, path, after, path in directories) for path, after in changes
+             if path in directories or after is None or after[0] == b'120000'}
+    files = [(path, after) for path, after in changes if path not in found]
+    # Output is held in memory, so large files keep the streaming reader.
+    sizes = {}
+    if len(files) > 1 and not any('\n' in path for path, _ in files):
+        listed = git(repo, 'cat-file', '--batch-check=%(objectname) %(objectsize)', check=False,
+                     data=b''.join(after[1] + b'\n' for _, after in files)).stdout.split(b'\n')
+        sizes = {row.split()[0]: int(row.split()[1]) for row in listed if row and row.split()[-1].isdigit()}
+    small = [(path, after) for path, after in files if sizes.get(after[1], 1 << 60) <= 4 << 20]
+    if small and sum(sizes[after[1]] for _, after in small) <= 64 << 20:
+        names = [after[1] + b' ' + os.fsencode(path) for path, after in small]
+        answer = git(repo, 'cat-file', '--batch', '--filters', data=b'\n'.join(names) + b'\n', check=False)
+        try:
+            written = read_batch(answer.stdout, names) if answer.returncode == 0 else {}
+        except (RuntimeError, ValueError):
+            written = {}  # A Git that reports the unfiltered size: ask per file.
+        for name, (path, after) in zip(names, small):
+            if written.get(name):
+                data = written[name][2]
+                found[path] = {'kind': 'file', 'mode': after[0].decode(), 'oid': facts.digest(
+                    b'blob', len(data), (data,), 'sha1' if len(after[1]) == 40 else 'sha256')}
+    rest = [(path, after) for path, after in files if path not in found]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found.update(zip((path for path, _ in rest),
+                         pool.map(lambda item: target_fingerprint(repo, target, *item), rest)))
+    return found
+
+
 def begin_transaction(repo, branch, head, target, index, original, prepared, changes, directories,
                       published_merges=None):
     """Pin the complete recovery payload before replacing the real index."""
     repo, index = Path(repo).resolve(), Path(index).resolve()
-    enforce_backup_cap(repo, target)
+    if not backup_room(repo):
+        enforce_backup_cap(repo, target)
+        backups_checked(repo)
     transaction = uuid.uuid4().hex
     record = {'schema': 1, 'id': transaction, 'created_at': int(time.time()),
               'head': head, 'target': target, 'branch': branch, 'index_path': str(index),
@@ -399,9 +468,12 @@ def begin_transaction(repo, branch, head, target, index, original, prepared, cha
         prepared_entries = index_entries(repo, dict(os.environ, GIT_INDEX_FILE=str(prepared_file)), paths)
     payload = {}  # OIDs only; the original index tree already preserves staged entries.
     published_merges = published_merges or {}
+    futures = target_fingerprints(repo, target, [(path, after) for path, _, after in changes
+                                                 if path not in published_merges], directories)
     for n, (path, before, after) in enumerate(changes):
         previous = raw_work(repo, path)
-        if 'oid' in previous and (before is None or previous['oid'] != before[1].decode()):
+        # Bytes that are in HEAD or in the published target need no copy: both commits are kept with this record.
+        if 'oid' in previous and not any(one and previous['oid'] == one[1].decode() for one in (before, after)):
             previous = raw_work(repo, path, save=True)
             payload[f'before-{n}'] = previous['oid']
         if path in published_merges:
@@ -409,7 +481,7 @@ def begin_transaction(repo, branch, head, target, index, original, prepared, cha
             if previous != expected:
                 raise BlockedPath('working bytes changed during published-base merge rehearsal', path)
         else:
-            future = target_fingerprint(repo, target, path, after, path in directories)
+            future = futures[path]
         record['paths'][path] = {'index': original_entries.get(path),
                                  'prepared_index': prepared_entries.get(path),
                                  'target_index': [x.decode() for x in after] if after else None,
@@ -439,9 +511,9 @@ def begin_transaction(repo, branch, head, target, index, original, prepared, cha
     zero = '0' * len(head)
     record['index_ref'] = profile.get().backup_prefix + 'index-' + transaction
     record['head_ref'] = profile.get().backup_prefix + 'head-' + transaction
-    git(repo, 'update-ref', record['index_ref'], backup, zero)
-    git(repo, 'update-ref', record['head_ref'], head, zero)
-    git(repo, 'update-ref', record['ref'], storage, zero)
+    # One transaction: the pending marker never exists without both backups.
+    git(repo, 'update-ref', '--stdin', data=''.join(f'update {ref} {oid} {zero}\n' for ref, oid in (
+        (record['index_ref'], backup), (record['head_ref'], head), (record['ref'], storage))).encode())
     return record
 
 
@@ -623,6 +695,8 @@ def recover_pending(repo, branch, events=None, *, pending_ref=None):
 
 
 def refuse_pending_overlap(repo, head, target, pending):
+    if not pending:
+        return
     incoming = [os.fsdecode(p) for p in git(repo, 'diff', '--no-renames', '--name-only', '-z', head, target, '--', '.').stdout.split(b'\0') if p]
     for record in pending:
         if any(a == b or a.startswith(b + '/') or b.startswith(a + '/')
@@ -658,18 +732,31 @@ def fetch_missing_objects(repo, objects, remote='origin'):
     return len(missing)
 
 
+def fetch_range_objects(repo, head, target, remote):
+    """Everything the commits between two tips brought in."""
+    fetched = fetch_missing_objects(repo, (head, target), remote)
+    for _ in range(16):
+        listed = git(repo, 'rev-list', '--objects', '--no-object-names', '--missing=print', head + '..' + target).stdout
+        missing = [line[1:].decode() for line in listed.splitlines() if line.startswith(b'?')]
+        if not missing:
+            return fetched
+        fetched += fetch_missing_objects(repo, missing, remote)
+    raise RuntimeError('object preparation exceeded 16 metadata discovery waves')
+
+
+def prefetch_adoption_objects(repo, head, target, remote):
+    """Fetch early what adoption will need. It only adds objects; a failure is left to adoption itself."""
+    try:
+        with object_preparation_budget():
+            return fetch_range_objects(repo, head, target, remote)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return 0
+
+
 def prepare_adoption_objects(repo, head, target, remote='origin', deadline=None):
     """Explicit OID fetches before index.lock; never deepen/refetch all history."""
     with object_preparation_budget(deadline):
-        fetched = fetch_missing_objects(repo, (head, target), remote)
-        for _ in range(16):
-            listed = git(repo, 'rev-list', '--objects', '--no-object-names', '--missing=print', head + '..' + target).stdout
-            missing = [line[1:].decode() for line in listed.splitlines() if line.startswith(b'?')]
-            if not missing:
-                break
-            fetched += fetch_missing_objects(repo, missing, remote)
-        else:
-            raise RuntimeError('object preparation exceeded 16 metadata discovery waves')
+        fetched = fetch_range_objects(repo, head, target, remote)
         # The range excludes H: include old entries and older published staged/raw
         # working bases needed by the rehearsal and backup, without fetching novel W.
         raw = git(repo, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', head, target, '--', '.').stdout.split(b'\0')
@@ -713,7 +800,8 @@ def superseded_by(repo, head, target):
         return git(repo, 'apply', '--cached', '--reverse', '--check', '-', env=env, data=patch, check=False).returncode == 0
 
 
-def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin', superseded=(), ff_only=False):
+def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='origin', superseded=(), ff_only=False,
+           published=None):
     repo = Path(git(repo, 'rev-parse', '--show-toplevel').stdout.decode().strip()).resolve()
     current = git(repo, 'symbolic-ref', '--short', '-q', 'HEAD', check=False)
     if current.returncode or current.stdout.decode().strip() != branch:
@@ -785,6 +873,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             identical = 0
             disk_baseline = {}
             local_additions = set()
+            own_published = set()
             historical_work = {}
             historical_index = set()
             zero = b'0' * len(head)
@@ -801,6 +890,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             # If the working tree already contains the incoming link, its old
             # tracked children are shadowed by that link, not real deletions.
             shadowed = set()
+            blobs = {} if ff_only else filtered_blobs(repo, [path for path, _, _ in changes])
             for path, before, after in sorted(changes, key=lambda item: item[0].count('/')):
                 if after and after[0] == b'120000' and not any(path.startswith(p + '/') for p in shadowed):
                     if work_entry(repo, path) == after:
@@ -818,8 +908,15 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             local_bases = read_local_bases(repo)
             outputs = profile.get().workspace_outputs
             outputs = outputs(repo) if outputs else None
+            # The publisher just published exactly the bytes that stood here. Whatever stands here now was
+            # written on top of them: the index gets the published version and the file stays as it is.
+            carried = {path for path, before, after in changes if before and after and entries.get(path) in (before, after)
+                       and before[0] == after[0] and after[0] in (b'100644', b'100755')
+                       and (published or {}).get(path) == after[1].decode()}
             # An unattended caller never merges working bytes or reconciles staged edits.
             for path, before, after in (() if ff_only else changes):
+                if path in carried:
+                    continue
                 staged = entries.get(path)
                 if (staged == before and before and after
                         and before[0] in (b'100644', b'100755') and before[0] == after[0]):
@@ -830,7 +927,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                     # a three-way merge (as for staged edits above and git's
                     # pull --autostash). A same-line conflict or a runtime data file
                     # keeps the local bytes and records their base instead.
-                    work = work_entry(repo, path, shadowed, path in incoming_directories)
+                    work = work_entry(repo, path, shadowed, path in incoming_directories, blobs)
                     if work and work not in (before, after):
                         working = raw_work(repo, path, save=True)
                         raw_entry = (work[0], working['oid'].encode()) if 'oid' in working else None
@@ -856,7 +953,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                     continue
                 if staged is not None and committed_ancestor_entry(repo, target, path, staged):
                     if before and after and staged[0] in (b'100644', b'100755'):
-                        work = work_entry(repo, path, shadowed, path in incoming_directories)
+                        work = work_entry(repo, path, shadowed, path in incoming_directories, blobs)
                         if work and work not in (before, staged, after):
                             working = raw_work(repo, path, save=True)
                             raw_entry = (work[0], working['oid'].encode()) if 'oid' in working else None
@@ -867,7 +964,7 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                                 continue
                     stale_reset[path] = before
                 elif (staged is None and before is not None
-                      and work_entry(repo, path, shadowed, path in incoming_directories) == before):
+                      and work_entry(repo, path, shadowed, path in incoming_directories, blobs) == before):
                     # A staged deletion that the disk still contradicts (bytes equal HEAD)
                     # is the same lag; real deletions no longer have the file on disk.
                     stale_reset[path] = before
@@ -930,8 +1027,13 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                     else:
                         blocking.append(path)
                     continue
-                actual = work_entry(repo, path, shadowed, path in incoming_directories)
+                actual = work_entry(repo, path, shadowed, path in incoming_directories, blobs)
                 observed[path] = actual
+                if path in carried and actual != after:
+                    own_published.add(path)
+                    mode, blob = after
+                    plan.append((True, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
+                    continue
                 if path in published_merges:
                     mode, blob = after
                     plan.append((True, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
@@ -997,6 +1099,9 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
                 if before and after and before[0] != after[0] and work not in (before, after):
                     raise BlockedPath('incoming type/mode change overlaps local work', path)
                 identical += work == after
+                if (staged == before and before and after and work == after and before[0] == after[0]
+                        and before[0] in (b'100644', b'100755')):
+                    own_published.add(path)
                 mode, blob = after if after else (b'0', zero)
                 plan.append((after is not None, mode + b' ' + blob + b'\t' + os.fsencode(path) + b'\0'))
             if plan and not blocking:
@@ -1046,11 +1151,14 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             # A plain modification-only transition whose index and working bytes both equal HEAD
             # cannot differ from the real fast-forward below (which refuses any overwrite), so the
             # 0.45 s dry-run two-tree read-tree is skipped there. Any other shape keeps it.
-            redundant = (not (plan or patch_equivalent or stale_reset or disk_baseline or historical_work
+            # The same holds where the disk already has the incoming bytes and the prepared index names them:
+            # an unchanged target entry is kept by the fast-forward without touching the file.
+            redundant = (not (len(plan) > len(own_published) or patch_equivalent or stale_reset or disk_baseline or historical_work
                               or local_additions or published_merges or shadowed or incoming_directories)
                          and all(before is not None and after is not None and before[0] == after[0]
                                  and before[0] in (b'100644', b'100755', b'120000')
-                                 and entries.get(path) == before and observed[path] == before
+                                 and entries.get(path) == before
+                                 and (observed[path] == before or path in own_published)
                                  for path, before, after in changes))
             if not redundant:
                 git(repo, 'read-tree', '-m', '-u', '-n', before_tree, target, env=env)
@@ -1059,7 +1167,8 @@ def _adopt(repo, branch, target, pending=(), *, publish_local=True, remote='orig
             if ff_only:
                 changed = any(raw_work(repo, p) != entry for p, entry in raw_observed.items())
             else:
-                changed = any(work_entry(repo, p, shadowed, p in incoming_directories) != entry
+                again = filtered_blobs(repo, observed)
+                changed = any(work_entry(repo, p, shadowed, p in incoming_directories, again) != entry
                               for p, entry in observed.items())
             if changed:
                 raise RuntimeError('working files changed during adoption rehearsal')
@@ -1160,20 +1269,23 @@ def backup_inventory(repo, target=None):
     settings = profile.get()
     prefix = settings.backup_prefix
     listed = git(repo, 'for-each-ref',
-                 f'--format=%(refname)%00%(objectname)%00%(objecttype)%00%(committerdate:unix)%00%(subject)%00%(parent)%00%(contents:trailers:key={settings.creation_trailer},valueonly,separator=)%00%(contents:trailers:key={settings.transaction_trailer},valueonly,separator=)',
+                 '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(committerdate:unix)%00%(subject)%00%(parent)%00%(contents:trailers)%00%01',
                  prefix, check=False)
     if listed.returncode:
         raise RuntimeError('backup inventory unavailable')
     automatic = re.compile(re.escape(prefix) + r'(index|head)-[0-9a-f]{32}')
     indices, heads, excluded = [], [], 0
-    # Trailer atoms can end in a newline; normalize them in Git's formatter.
-    for line in listed.stdout.decode(errors='replace').split('\n'):
-        if not line:
-            continue
-        fields = line.split('\0')
-        if len(fields) != 8:
+    # All trailers in one field: an older Git (seen with 2.45.4) mixes the values of two trailer fields.
+    rows = listed.stdout.decode(errors='replace').split('\0\x01\n')
+    if rows.pop():
+        raise RuntimeError('malformed backup inventory')
+    for row in rows:
+        fields = row.split('\0')
+        if len(fields) != 7:
             raise RuntimeError('malformed backup inventory')
-        name, oid, kind, stamp, subject, parents, created, transaction = fields
+        name, oid, kind, stamp, subject, parents, trailers = fields
+        trailers = dict(line.split(': ', 1) for line in trailers.splitlines() if ': ' in line)
+        created, transaction = (trailers.get(key, '') for key in (settings.creation_trailer, settings.transaction_trailer))
         match = automatic.fullmatch(name)
         if not match or kind != 'commit':
             excluded += 1
@@ -1184,7 +1296,7 @@ def backup_inventory(repo, target=None):
             parents = parents.split()
             legacy = subject == 'Preserve index before publisher fast-forward' and len(parents) == 1
             modern = (subject == 'Preserve index before publisher fast-forward' and len(parents) == 2
-                      and created.isdigit() and re.fullmatch('[0-9a-f]{32}', transaction or '')
+                      and created.isdigit() and re.fullmatch('[0-9a-f]{32}', transaction)
                       and name.endswith(transaction))
             indices.append({'name': name, 'oid': oid, 'parents': parents,
                             'created_at': int(created) if modern else int(stamp) if legacy and stamp.isdigit() else None,
@@ -1261,6 +1373,37 @@ def enforce_backup_cap(repo, target):
     return basis
 
 
+BACKUP_CHECK_SECONDS = 6 * 3600
+
+
+def backup_mark(repo):
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip())
+    return common / (profile.get().scratch_prefix + 'backups-checked')
+
+
+def backups_checked(repo):
+    try:
+        backup_mark(repo).write_text(str(int(time.time())) + '\n')
+    except OSError:
+        pass  # The next run checks again.
+
+
+def backup_room(repo):
+    """Whether a recent full check exists and even the bare number of backup names is below the cap.
+
+    Names are counted without opening their commits. They are at least as many as the
+    pairs the cap counts, so this never passes where the full check would refuse.
+    """
+    try:
+        age = time.time() - backup_mark(repo).stat().st_mtime
+    except OSError:
+        return False
+    if not 0 <= age < BACKUP_CHECK_SECONDS:
+        return False
+    listed = git(repo, 'for-each-ref', '--format=%(refname)', profile.get().backup_prefix, check=False)
+    return listed.returncode == 0 and listed.stdout.count(b'\n') + 1 <= BACKUP_PAIR_LIMIT
+
+
 def unpublished_commits(repo, target):
     details = git(repo, 'log', f'--format=%H%x1f%s%x1f%cI%x1f%(trailers:key={profile.get().writer_trailer},valueonly)%x1e',
                   str(target) + '..HEAD', '--', '.').stdout.decode(errors='replace')
@@ -1273,8 +1416,17 @@ def unpublished_commits(repo, target):
 
 
 def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin', superseded=(), _publish_lock=None,
-                   ff_only=False):
-    """ff_only never recovers or publishes. Only an opted-in workspace carries unstaged files."""
+                   ff_only=False, published=None):
+    """ff_only never recovers or publishes. Only an opted-in workspace carries unstaged files.
+
+    `published`: path -> blob of files the caller published from exactly the bytes in this checkout.
+    """
+    with facts.repository_facts():
+        return _adopt_checkout(repo, branch, target, publish_local, remote, superseded, _publish_lock, ff_only,
+                               published)
+
+
+def _adopt_checkout(repo, branch, target, publish_local, remote, superseded, _publish_lock, ff_only, published):
     events = []
     try:
         if not target:
@@ -1285,7 +1437,7 @@ def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin',
                 raise RuntimeError('pending adoption requires recovery before fast-forward')
             pending = [] if ff_only else recover_pending(repo, branch, events)
             result = _adopt(repo, branch, target, pending=pending, publish_local=publish_local, remote=remote,
-                            superseded=superseded, ff_only=ff_only)
+                            superseded=superseded, ff_only=ff_only, published=published)
             if result['status'] == 'adopted' and result['head'] == result['head_before']:
                 result['preserved_paths'] = sorted(record_local_bases(repo, result['head'], {}))
             if events:
@@ -1319,7 +1471,10 @@ def adopt_checkout(repo, branch, target, *, publish_local=True, remote='origin',
     if ff_only or 'index_backup_ref' in result:
         return result
     try:
+        if backup_room(repo):
+            return result
         pruned = prune_backup_refs(repo, target=result.get('head') or target)
+        backups_checked(repo)
     except Exception as error:
         # Maintenance must never turn a landed publication into a reported failure.
         print('backup prune skipped: ' + (str(error).partition('\n')[0] or type(error).__name__), file=sys.stderr)

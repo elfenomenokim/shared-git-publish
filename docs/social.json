@@ -10,7 +10,7 @@
     " M api.py"
   ],
   "flow": [
-    "Private index from your paths",
+    "Commit only the paths you name",
     "Push onto the remote tip",
     "Checkout moves, other edits stay"
   ]

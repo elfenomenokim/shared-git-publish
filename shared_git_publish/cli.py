@@ -3,7 +3,6 @@ import argparse
 import json
 import signal
 import subprocess
-import sys
 
 from .adopt import adopt_checkout, git
 from .profile import profile
@@ -43,24 +42,6 @@ def run_unit(args):
         if remote_checkout:
             result['remote_checkout'] = remote_checkout(root, args.remote, tip)
     return result
-
-
-def legacy_publish(argv=None, *, record_files=None):
-    parser = publish_parser(argparse.ArgumentParser(
-        description='Publish owned working files without the shared index. Unstaged foreign edits cannot be distinguished.'))
-    if record_files is not None:
-        parser.add_argument('--no-record', action='store_true', help='Skip automatic CHANGELOG entries')
-    args = parser.parse_args(argv)
-    if not args.path and not args.delete:
-        parser.error('at least one --path or --delete is required')
-    if getattr(args, 'no_record', False):
-        record_files = None
-    try:
-        print(json.dumps(publish(args, record_files=record_files)))
-    except CLI_ERRORS as error:
-        print(json.dumps({'status': 'error', 'error': str(error)}), file=sys.stderr)
-        return 1
-    return 0
 
 
 def legacy_unit(argv=None):

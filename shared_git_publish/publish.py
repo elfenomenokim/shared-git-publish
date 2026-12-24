@@ -1,4 +1,5 @@
 """Publish owned working files without the shared index. Unstaged foreign edits cannot be distinguished."""
+from contextvars import copy_context
 import difflib
 import os
 from pathlib import Path
@@ -6,17 +7,23 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+import unicodedata
 
 from .adopt import (
     _object_preparation_deadline, adopt_checkout, fetch_missing_objects,
-    object_preparation_budget, publication_lock, read_local_bases,
+    object_preparation_budget, path_batches, prefetch_adoption_objects, publication_lock, read_local_bases,
 )
+from . import facts
 from .ledger_merge import try_merge_diff3
 from .profile import commit_message, profile
 from .transport import push as push_once, deterministic_race, run_with_file_input
+from .trees import read_batch, rewrite_tree
 
 def git(repo, *args, data=None, env=None, check=True):
+    if data is None and env is None and (known := facts.lookup(repo, args)):
+        return known
     env = dict(os.environ if env is None else env, GIT_NO_LAZY_FETCH='1', GIT_LITERAL_PATHSPECS='1')
     deadline = _object_preparation_deadline.get()
     timeout = 120 if deadline is None else min(120, deadline - time.monotonic())
@@ -131,6 +138,80 @@ def merge(repo, td, ours, base, theirs, path):
                        'No conflict markers were published.' + detail)
 
 
+def in_background(work, *args):
+    """Start independent work with this publication's profile; the returned call waits for its answer."""
+    answer = []
+    thread = threading.Thread(target=copy_context().run, args=(lambda: answer.append(work(*args)),), daemon=True)
+    thread.start()
+
+    def wait():
+        thread.join()
+        return answer[0] if answer else None
+    return wait
+
+
+def fetch_tip(repo, remote, branch):
+    """Fetch the branch and name its commit from the same connection."""
+    ref = 'refs/heads/' + branch
+    fetched = git(repo, 'fetch', '--porcelain', '--no-recurse-submodules', remote, ref, check=False)
+    if fetched.returncode == 129:  # Git before 2.41 does not know --porcelain.
+        tip = git(repo, 'ls-remote', '--exit-code', remote, ref).stdout.split()[0].decode()
+        git(repo, 'fetch', remote, ref)
+        return tip
+    if fetched.returncode:
+        raise RuntimeError(fetched.stderr.decode(errors='replace').strip() or 'git fetch failed')
+    for line in fetched.stdout.splitlines():
+        if line.endswith(b' FETCH_HEAD'):
+            return line[2:].split()[1].decode()
+    raise RuntimeError('git fetch did not name the remote commit')
+
+
+def _named_rows(repo, paths, *question):
+    """(exact path, fields) for a listing command that takes paths; children of a named directory are left out."""
+    for batch in path_batches(paths):
+        for row in git(repo, *question, '--', *batch).stdout.split(b'\0'):
+            if row:
+                meta, name = row.split(b'\t', 1)
+                if (path := os.fsdecode(name)) in paths:
+                    yield path, meta.split()
+
+
+def tree_entries(repo, commit, paths):
+    """path -> [mode, kind, oid] of these exact paths in a commit."""
+    return dict(_named_rows(repo, paths, 'ls-tree', '-z', commit))
+
+
+def index_stages(repo, paths):
+    """path -> [[mode, oid, stage], ...] of these exact paths in the shared index."""
+    found = {}
+    for path, fields in _named_rows(repo, paths, 'ls-files', '-s', '-z'):
+        found.setdefault(path, []).append(fields)
+    return found
+
+
+def store_blobs(repo, td, contents):
+    """Write these exact bytes with one Git process; oid per content."""
+    names = []
+    for n, content in enumerate(contents):
+        file = Path(td) / f'blob-{n}'
+        file.write_bytes(content)
+        names.append(os.fsencode(file) + b'\n')
+    stored = git(repo, 'hash-object', '-w', '--no-filters', '--stdin-paths', data=b''.join(names)).stdout.decode().split()
+    if len(stored) != len(names):
+        raise RuntimeError('Git did not store every file')
+    return stored
+
+
+def outside_toplevel(repo, folder):
+    """Whether this folder belongs to a repository inside this one."""
+    one = folder
+    while one != repo and one.is_relative_to(repo):
+        if (one / '.git').exists() or (one / 'HEAD').exists():
+            return Path(git(folder, 'rev-parse', '--show-toplevel').stdout.decode().strip()) != repo
+        one = one.parent
+    return one != repo and Path(git(folder, 'rev-parse', '--show-toplevel').stdout.decode().strip()) != repo
+
+
 def parser(ap):
     ap.add_argument('--repo', required=True)
     ap.add_argument('--path', action='append', default=[], help='literal repository-relative working file')
@@ -147,19 +228,13 @@ def parser(ap):
     return ap
 
 
-def publish(a, *, record_files=None):
-    if not a.path and not a.delete:
-        raise RuntimeError('at least one --path or --delete is required')
-    if a.remote.startswith('-'):
-        raise RuntimeError('remote must be a name or URL, not an option')
-    settings = profile.get()
-    repo = Path(git(a.repo, 'rev-parse', '--show-toplevel').stdout.decode().strip())
-    source_root = Path(a.source_root).resolve() if a.source_root else repo
-    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip())
-    head_commit = git(repo, 'rev-parse', 'HEAD').stdout.decode().strip()
-    base = git(repo, 'rev-parse', '--verify', (a.base or head_commit) + '^{commit}').stdout.decode().strip()
-    if settings.check_repo:
-        settings.check_repo(str(repo))
+def publish(a):
+    with facts.repository_facts():
+        return _publish(a)
+
+
+def read_work(a, settings, repo, source_root):
+    """path -> (bytes, mode), or None for a deletion, of every named path."""
     files = {}
     for path in a.path + a.delete:
         if not path or path.startswith(('-', ':')):
@@ -176,7 +251,7 @@ def publish(a, *, record_files=None):
         parent = f.parent
         while not parent.exists():
             parent = parent.parent
-        if Path(git(parent, 'rev-parse', '--show-toplevel').stdout.decode().strip()) != repo or git(repo, 'ls-files', '-u', '--', path).stdout:
+        if outside_toplevel(repo, parent):
             raise RuntimeError('nested repository or unresolved index conflict: ' + path)
         content = None
         if path not in a.delete:
@@ -194,14 +269,46 @@ def publish(a, *, record_files=None):
             settings.check_path(path, lambda: content, committed=False)
         files[path] = None if content is None else (
             content, '100755' if source_file.stat().st_mode & stat.S_IXUSR else '100644')
+    return files
+
+
+def _publish(a):
+    if not a.path and not a.delete:
+        raise RuntimeError('at least one --path or --delete is required')
+    if a.remote.startswith('-'):
+        raise RuntimeError('remote must be a name or URL, not an option')
+    settings = profile.get()
+    repo = Path(git(a.repo, 'rev-parse', '--show-toplevel').stdout.decode().strip())
+    if git(repo, 'config', '--bool', 'core.precomposeunicode', check=False).stdout.strip() == b'true':
+        # Git on a Mac keeps names composed. The tree is written without Git's own reading of the arguments.
+        a.path, a.delete = ([unicodedata.normalize('NFC', path) for path in paths] for paths in (a.path, a.delete))
+    source_root = Path(a.source_root).resolve() if a.source_root else repo
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip())
+    named_base = a.base and git(repo, 'rev-parse', '--verify', a.base + '^{commit}').stdout.decode().strip()
+    head_commit = git(repo, 'rev-parse', 'HEAD').stdout.decode().strip()
+    if settings.check_repo:
+        settings.check_repo(str(repo))
+    files = read_work(a, settings, repo, source_root)
     git(repo, 'check-ref-format', 'refs/heads/' + a.branch)
     with publication_lock(repo) as lock:
+        head_now = git(repo, 'rev-parse', 'HEAD').stdout.decode().strip()
+        if head_now != head_commit:
+            # Another publication moved this checkout while this one waited. Its files may have
+            # moved too: read them again, so that bytes and base belong together.
+            head_commit, files = head_now, read_work(a, settings, repo, source_root)
+        base = named_base or head_commit
+        read = {path: item[0] for path, item in files.items() if item}
         preparation_deadline = time.monotonic() + 300
         with tempfile.TemporaryDirectory(prefix=settings.scratch_prefix + 'publish-', dir=common) as td:
             excluded = []
+            stages = index_stages(repo, files)
+            for path, rows in stages.items():
+                if any(stage != b'0' for _, _, stage in rows):
+                    raise RuntimeError('nested repository or unresolved index conflict: ' + path)
+            heads = {} if a.source_root else tree_entries(repo, head_commit, files)
             for path, item in ([] if a.source_root else list(files.items())):
-                head = git(repo, 'ls-tree', head_commit, '--', path).stdout.split()
-                index = git(repo, 'ls-files', '-s', '--', path).stdout.split()
+                head = heads.get(path)
+                index = stages[path][0] if path in stages else None
                 if (head and not index) or (index and not head):
                     raise RuntimeError('staged addition/deletion cannot be separated safely: ' + path)
                 if head and index and (index[0] != head[0] or index[1] != head[2]):
@@ -211,72 +318,68 @@ def publish(a, *, record_files=None):
                     head_bytes = git(repo, 'cat-file', 'blob', head[2].decode()).stdout
                     files[path] = (merge(repo, td, item[0], staged, head_bytes, path), item[1])
                     excluded.append(path)
-            env = os.environ.copy()
-            env['GIT_INDEX_FILE'] = str(Path(td) / 'index')
+            on_branch = not a.no_adopt and git(repo, 'symbolic-ref', '--short', '-q', 'HEAD',
+                                               check=False).stdout.decode().strip() == a.branch
             local_bases = {} if (a.base or a.source_root) else read_local_bases(repo)
+            prefetches = []
             for attempt in range(4):
-                # Resolve before fetching; a later advance produces a deterministic NFF retry.
-                tip = git(repo, 'ls-remote', '--exit-code', a.remote, 'refs/heads/' + a.branch).stdout.split()[0].decode()
-                git(repo, 'fetch', a.remote, 'refs/heads/' + a.branch)
-                git(repo, 'cat-file', '-e', tip + '^{commit}')
+                # A later advance produces a deterministic NFF retry.
+                tip = fetch_tip(repo, a.remote, a.branch)
                 if git(repo, 'merge-base', '--is-ancestor', base, tip, check=False).returncode:
                     raise RuntimeError('working base is not an ancestor of the remote tip')
-                git(repo, 'read-tree', tip, env=env)
-                entries = {}
+                if on_branch and tip != head_commit:
+                    # Adoption needs what others published since this checkout's commit. Fetch it while the
+                    # commit is built and pushed; adoption looks again and fetches what is still missing.
+                    prefetches.append(in_background(prefetch_adoption_objects, repo, head_commit, tip, a.remote))
                 with object_preparation_budget(preparation_deadline):
-                    required = set()
-                    for path in files:
-                        old_entry = git(repo, 'ls-tree', base, '--', path).stdout.split()
-                        upstream_entry = git(repo, 'ls-tree', tip, '--', path).stdout.split()
-                        entries[path] = old_entry, upstream_entry
-                        required.update(entry[2].decode() for entry in (old_entry, upstream_entry)
-                                        if entry and entry[0] in (b'100644', b'100755', b'120000'))
-                    fetch_missing_objects(repo, required, remote=a.remote)
-                changed = []
+                    olds, upstreams = tree_entries(repo, base, files), tree_entries(repo, tip, files)
+                    required = sorted({entry[2] for entry in (*olds.values(), *upstreams.values()) if entry[1] == b'blob'})
+                    fetch_missing_objects(repo, {oid.decode() for oid in required}, remote=a.remote)
+                    blobs = read_batch(git(repo, 'cat-file', '--batch', data=b'\n'.join(required) + b'\n').stdout,
+                                       required) if required else {}
+                content_of = lambda entry: blobs[entry[2]][2] if entry and entry[1] == b'blob' else b''
                 text_changes = {}
+                edits = {}  # path -> (mode, bytes), or None for a deletion
                 for path, item in files.items():
-                    old_entry, upstream_entry = entries[path]
+                    old_entry, upstream_entry = olds.get(path), upstreams.get(path)
                     if old_entry and upstream_entry and old_entry[0] != upstream_entry[0]:
                         raise RuntimeError('upstream changed file mode; resolve conflict: ' + path)
                     if item is not None and not item[0] and not a.allow_empty and old_entry:
-                        size = git(repo, 'cat-file', '-s', f'{base}:{path}')
-                        if int(size.stdout) > 0:
+                        if content_of(old_entry):
                             raise RuntimeError('refusing empty --path with nonempty base: ' + path +
                                                '; use --allow-empty for intentional empty content, --delete for deletion')
-                    old = git(repo, 'show', f'{base}:{path}', '--', path, check=False)
+                    old, upstream = content_of(old_entry), content_of(upstream_entry)
                     recorded = local_bases.get(path)
                     if recorded and (recorded.get('base') is None or recorded.get('head') is None):
                         raise RuntimeError('local work overlaps an upstream addition or deletion; resolve conflict: ' + path)
-                    if (recorded and old.returncode == 0 and old_entry
+                    if (recorded and old_entry
                             and recorded.get('head') == old_entry[2].decode()):
                         # Adoption kept these local bytes over a conflicting incoming change;
                         # they derive from the recorded blob, not HEAD. Merging against HEAD
                         # would silently revert the incoming change.
-                        old = git(repo, 'cat-file', 'blob', recorded['base'], check=False)
-                        if old.returncode:
+                        kept = git(repo, 'cat-file', 'blob', recorded['base'], check=False)
+                        if kept.returncode:
                             raise RuntimeError('recorded local base is missing; resolve conflict: ' + path)
-                    upstream = git(repo, 'show', f'{tip}:{path}', '--', path, check=False)
-                    if old.returncode and upstream.returncode == 0:
+                        old = kept.stdout
+                    if not old_entry and upstream_entry:
                         raise RuntimeError('upstream added path; resolve conflict: ' + path)
-                    if old.returncode == 0 and upstream.returncode:
+                    if old_entry and not upstream_entry:
                         raise RuntimeError('upstream deleted path; resolve conflict: ' + path)
                     if item is None:
-                        if old.returncode or upstream.returncode or old.stdout != upstream.stdout:
+                        if not old_entry or not upstream_entry or old != upstream:
                             raise RuntimeError('deletion requires the unchanged last version on remote: ' + path)
-                        git(repo, 'update-index', '--force-remove', '--', path, env=env)
-                        changed.append(path)
+                        edits[path] = None
                         if settings.check_working_changes:
-                            text_changes[path] = (upstream.stdout, None)
+                            text_changes[path] = (upstream, None)
                         continue
                     content, mode = item
-                    if old.returncode == 0 and old.stdout != upstream.stdout:
-                        content = merge(repo, td, content, old.stdout, upstream.stdout, path)
-                    blob = git(repo, 'hash-object', '-w', '--stdin', data=content).stdout.decode().strip()
-                    git(repo, 'update-index', '--add', '--cacheinfo', f'{mode},{blob},{path}', env=env)
-                    if not upstream_entry or (mode.encode(), blob.encode()) != (upstream_entry[0], upstream_entry[2]):
-                        changed.append(path)
-                        if settings.check_working_changes:
-                            text_changes[path] = (upstream.stdout, content)
+                    if old_entry and old != upstream:
+                        content = merge(repo, td, content, old, upstream, path)
+                    edits[path] = mode, content
+                    if settings.check_working_changes and (
+                            not upstream_entry or upstream_entry[1] != b'blob'
+                            or (mode.encode(), content) != (upstream_entry[0], upstream)):
+                        text_changes[path] = (upstream, content)
                 if settings.check_working_changes and text_changes:
                     with object_preparation_budget(preparation_deadline):
                         patched = settings.check_working_changes(repo, tip, a.remote, text_changes)
@@ -285,8 +388,7 @@ def publish(a, *, record_files=None):
                             if p_path in files and files[p_path] is not None and files[p_path][0] != p_bytes:
                                 _, p_mode = files[p_path]
                                 files[p_path] = (p_bytes, p_mode)
-                                blob = git(repo, 'hash-object', '-w', '--stdin', data=p_bytes).stdout.decode().strip()
-                                git(repo, 'update-index', '--add', '--cacheinfo', f'{p_mode},{blob},{p_path}', env=env)
+                                edits[p_path] = p_mode, p_bytes
                                 target_file = source_root / p_path
                                 if target_file.is_file() and not target_file.is_symlink():
                                     import shutil
@@ -300,17 +402,11 @@ def publish(a, *, record_files=None):
                                         if os.path.exists(scratch):
                                             os.unlink(scratch)
                 message = commit_message(a.message)
-                if record_files is not None and changed:
-                    with object_preparation_budget(preparation_deadline):
-                        records = record_files(repo, a.remote, env, frozenset(files), changed, message)
-                    for path, (content, mode) in records.items():
-                        if settings.check_path:
-                            settings.check_path(path, lambda: content, committed=False)
-                        blob = git(repo, 'hash-object', '-w', '--stdin', data=content).stdout.decode().strip()
-                        git(repo, 'update-index', '--cacheinfo', f'{mode},{blob},{path}', env=env)
-                # Keep untouched remote entries without fetching their blobs in a blobless clone.
-                tree = git(repo, 'write-tree', '--missing-ok', env=env).stdout.decode().strip()
-                if tree == git(repo, 'rev-parse', tip + '^{tree}').stdout.decode().strip():
+                written = [path for path, edit in edits.items() if edit is not None]
+                oids = dict(zip(written, store_blobs(repo, td, [edits[path][1] for path in written]))) if written else {}
+                tree, tip_tree = rewrite_tree(git, repo, tip, {
+                    path: edit and (edit[0], oids[path]) for path, edit in edits.items()})
+                if tree == tip_tree:
                     # Nothing differs from the remote tip: report it instead of pushing an empty commit.
                     return {'status': 'unchanged', 'base': tip, 'paths': list(files)}
                 commit = git(repo, 'commit-tree', tree, '-p', tip, '-m', message).stdout.decode().strip()
@@ -322,15 +418,24 @@ def publish(a, *, record_files=None):
                     raise RuntimeError('push outcome uncertain; do not resend: ' + push.stderr.decode(errors='replace'))
                 if attempt == 3:
                     raise RuntimeError('push rejected non-fast-forward after 3 rebuilds')
-        adoption = None if a.no_adopt else adopt_checkout(repo, a.branch, commit, remote=a.remote,
-                                                publish_local=settings.publish_local_on_adopt, _publish_lock=lock)
         result = {'status': 'published', 'commit': commit, 'base': tip,
                   'push_reconciled': push.reconciled, 'slow_push_diagnostic': push.diagnostic,
                   'staged_deltas_excluded': excluded, 'nff_rebuilds': attempt}
+        # Files whose published bytes are the bytes read here, unmerged: later edits stand on them.
+        published = {} if a.source_root else {path: oids[path] for path, content in read.items()
+                                              if path in oids and edits[path][1] == content}
+        # The push is confirmed. Reading the remote's own checkout does not depend on this one.
+        remote_state = (in_background(settings.remote_checkout, repo, a.remote, commit)
+                        if settings.remote_checkout else None)
+        for prefetched in prefetches:
+            prefetched()
+        adoption = None if a.no_adopt else adopt_checkout(repo, a.branch, commit, remote=a.remote,
+                                                publish_local=settings.publish_local_on_adopt, _publish_lock=lock,
+                                                published=published)
         if not a.no_adopt:
             result['adoption'] = adoption
-        if settings.remote_checkout:
-            result['remote_checkout'] = settings.remote_checkout(repo, a.remote, commit)
+        if remote_state:
+            result['remote_checkout'] = remote_state()
         drift = settings.flow_maps(repo, list(files)) if settings.flow_maps else None
         if drift is not None:
             result['flowMaps'] = drift

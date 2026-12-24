@@ -306,6 +306,8 @@ def try_merge_diff3(repo, ours_path, base_path, theirs_path, path):
         text = result.stdout.decode('utf-8')
     except UnicodeDecodeError:
         return None, 'binary or non-UTF-8 conflict'
+    if not text:  # Git refuses a file with a NUL byte and says nothing: that nothing is no result.
+        return None, 'binary or non-UTF-8 conflict'
     segments = _parse_diff3_segments(text)
     if segments is None:
         return None, None

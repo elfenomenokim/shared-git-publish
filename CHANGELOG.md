@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-24
+
+### Fixed
+
+- **Data loss in 0.2.0.** `publish` could replace a shared log on the remote with an empty file
+  and still answer `"status": "published"`. This happened when the log held a NUL byte and both
+  you and somebody else had changed it since your checkout's commit. 0.3.0 reports a merge
+  conflict and sends nothing. 0.1.0 is not affected.
+
+  Shared logs are `*.jsonl`; `CHANGELOG.md`, `BACKLOG.md`, `DECISION_LOG.md`, `PROGRESS.md`,
+  `MEMORY.md`, `RELEASE-LEDGER.md`, `SHOPPING.md`, `.workflow-state.md` and `active*.md` in
+  upper or lower case; and daily notes such as `memory/2026-12-24.md`.
+
+  If you used 0.2.0, look for such files that became empty:
+
+  ```sh
+  git fetch origin
+  git log --all --oneline --find-object=$(git hash-object /dev/null) -- '*.md' '*.jsonl'
+  ```
+
+  The list also names files that were emptied on purpose or were empty from the start. For a real
+  loss, `git show COMMIT^:PATH` prints the version that was on the remote before. Your own
+  version was left in the checkout that published it.
+
+- With an older Git (seen with 2.38 to 2.45), backup refs were not recognised: they never expired,
+  and after enough of them `adopt` refused with `backup_ref_cap`.
+
+### Changed
+
+- `publish` and `adopt` start fewer Git processes, which shortens most runs. Commands, options
+  and JSON are unchanged. `publish` writes the new tree directly instead of filling a private index.
+- An edit you make to a file while its publication runs stays in the checkout as an ordinary change
+  on top of the published version.
+- When another publication moved the checkout while `publish` waited for the lock, it reads the
+  named files again.
+- `adopt` counts its backup refs in full at most every six hours. It notes the time in
+  `.git/shared-git-publish-backups-checked`.
+
+### Removed
+
+- For Python callers: `cli.legacy_publish` and the `record_files` argument of `publish.publish`.
+  The command line never used them.
+
 ## 0.2.0 - 2026-12-21
 
 ### Added
