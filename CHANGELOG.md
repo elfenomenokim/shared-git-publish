@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## [0.3.1] - 2026-12-26
+
+### Fixed
+
+- A branch that the remote does not have now says so and names `--branch`.
+- A path typed from a subfolder now suggests the path from the repository root, not another file.
+
+### Changed
+
+- README pages rewritten around a practice repository; commands, limits and the comparison moved
+  to `docs/reference.md` and `docs/ko/reference.md`.
 
 ## 0.3.0 - 2026-12-24
 

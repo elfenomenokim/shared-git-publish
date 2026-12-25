@@ -1704,5 +1704,23 @@ class TestExplicitObjectPreparation(TestPublishUnitBase):
 
 
 
+class TestMessagesNameTheNextStep(TestPublishUnitBase):
+    def publish(self, *args, cwd):
+        done = subprocess.run([*CLI, "publish", "--repo", self.local_dir, "-m", "m", *args],
+                              cwd=cwd, capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+        return json.loads(done.stdout)["publication"]["error"]
+
+    def test_a_path_from_a_subfolder_and_a_missing_branch(self):
+        self._create_initial_commit()
+        sub = os.path.join(self.local_dir, "sub")
+        os.mkdir(sub)
+        with open(os.path.join(sub, "n.txt"), "w") as handle:
+            handle.write("n\n")
+        self.assertIn("did you mean: sub/n.txt?", self.publish("--path", "n.txt", cwd=sub))
+        error = self.publish("--path", "sub/n.txt", "--branch", "trunk", cwd=self.local_dir)
+        self.assertIn("name one with --branch", error)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -69,6 +69,10 @@ def _fix_segment_typos(root, parts):
 
 def _suggest_missing_paths(repo, source_root, path):
     """Suggest close existing repository paths for a typo or doubled-prefix path."""
+    # 0. A path typed from a subfolder: paths start at the repository root.
+    here = Path.cwd() / path
+    if here.is_file() and here.resolve().is_relative_to(Path(repo).resolve()):
+        return [here.resolve().relative_to(Path(repo).resolve()).as_posix()]
     suggestions = []
     # 1. Embedded absolute path (e.g. "proj//Users/.../agents-workspace/docs/a.md").
     repo_str = str(repo).rstrip('/')
@@ -159,7 +163,10 @@ def fetch_tip(repo, remote, branch):
         git(repo, 'fetch', remote, ref)
         return tip
     if fetched.returncode:
-        raise RuntimeError(fetched.stderr.decode(errors='replace').strip() or 'git fetch failed')
+        reason = fetched.stderr.decode(errors='replace').strip() or 'git fetch failed'
+        if "couldn't find remote ref" in reason:
+            reason += f' (no branch {branch} on {remote}; name one with --branch)'
+        raise RuntimeError(reason)
     for line in fetched.stdout.splitlines():
         if line.endswith(b' FETCH_HEAD'):
             return line[2:].split()[1].decode()

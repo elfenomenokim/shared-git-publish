@@ -4,115 +4,101 @@
 
 # shared-git-publish
 
-Publish explicit Git work and advance shared checkouts while preserving local edits.
+**Push your files from a shared checkout and leave the other edits alone.**
 
-[한국어](README.ko.md) · Python 3.9+
+[한국어](https://github.com/elfenomenokim/shared-git-publish/blob/main/README.ko.md) · [Install](#install) · [First use](#first-use) · [Reference](https://github.com/elfenomenokim/shared-git-publish/blob/main/docs/reference.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-
-[Install](#install) · [Quick start](#quick-start) · [Why](#why) · [Reference](#reference) · [Limits](#limits)
+[![PyPI](https://img.shields.io/pypi/v/shared-git-publish)](https://pypi.org/project/shared-git-publish/)
+[![tests](https://github.com/elfenomenokim/shared-git-publish/actions/workflows/tests.yml/badge.svg)](https://github.com/elfenomenokim/shared-git-publish/actions/workflows/tests.yml)
+[![license](https://img.shields.io/github/license/elfenomenokim/shared-git-publish)](https://github.com/elfenomenokim/shared-git-publish/blob/main/LICENSE)
 
 </div>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/dark.gif">
-    <img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/light.gif" width="900" alt="Two files are edited in one checkout; note.txt is published to the remote while the edit to api.py stays in place">
+    <img src="https://raw.githubusercontent.com/elfenomenokim/shared-git-publish/main/docs/demo/light.gif" width="880" alt="Two files are edited; note.txt is pushed to the remote and the edit to api.py stays">
   </picture>
 </p>
 
+When several people or coding agents edit one checkout, they share one Git index. A plain `git commit` takes what someone else staged, and `git pull` stops on a file they are still editing. shared-git-publish builds a commit from the files you name, pushes it, and moves the checkout forward around the other edits.
+
+Use it to:
+
+- push your own files while others keep editing the same folder
+- push without committing what someone else has staged
+- bring a checkout up to date without losing local edits
+
+## Why use it
+
+- **Only the files you name go out.** Other files, staged or not, are not committed.
+- **No pull first.** The commit is built on the newest remote commit.
+- **It merges, or it stops.** Edits in different parts of one file are combined. A conflict sends nothing.
+- **It tells the two results apart.** JSON says whether the push worked and whether your checkout moved.
+- **It does not push blindly again.** After an unclear push it checks the remote.
+
+If each writer can have a separate folder, another tool fits better: see the [comparison](https://github.com/elfenomenokim/shared-git-publish/blob/main/docs/reference.md#other-tools).
+
 ## Install
+
+You need macOS or Linux (not Windows), Git 2.38 or newer and Python 3.9 or newer. With [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```sh
 uv tool install shared-git-publish
 ```
 
-`pipx install shared-git-publish` works too. In an activated virtual environment,
-run `python -m pip install shared-git-publish`.
+Or `pipx install shared-git-publish`. If the command is not found, run `uv tool update-shell` and open a new terminal.
 
-You need macOS or Linux, Git 2.38 or newer and Python 3.9 or newer. Install
-`lsof` to let the tool verify that an old index lock has no holder.
+## First use
 
-If you used 0.2.0 on logs that can hold NUL bytes, read the
-[0.3.0 notes](https://github.com/elfenomenokim/shared-git-publish/blob/main/CHANGELOG.md#030---2026-12-24): it could publish such a log empty.
+Try it on a practice repository first: it pushes only to a folder on your disk. Git needs your `user.name` and `user.email` set.
 
-## Quick start
+**1. Make the practice repository.**
 
-In a temporary checkout called `work`, commit `note.txt`, push it to
-`origin/main`, and then edit it. These commands show the status fields from that
-example. The full JSON also carries commit IDs and recovery details.
-
-```console
-$ shared-git-publish publish --repo work --path note.txt --message 'Update note' | jq -c '[.publication.status, .adoption.status]'
-["published","adopted"]
-$ shared-git-publish adopt --repo work --target origin/main | jq -c '.adoption.status'
-"up_to_date"
-$ shared-git-publish publish-commit --repo work --tip HEAD --path note.txt --no-adopt | jq -c '[.publication.status, .adoption.status]'
-["up_to_date","skipped"]
+```sh
+git init -q --bare -b main practice.git
+git clone -q practice.git work
+cd work
+echo 'first note' > note.txt
+echo 'def ping(): return "ok"' > api.py
+git add note.txt api.py
+git commit -qm Start
+git push -q origin HEAD:main
 ```
 
-## Why
+**2. Edit both files,** as two people would.
 
-Several people or coding agents editing one checkout share one index. A plain `git commit` takes whatever another writer had staged, and `git pull` stops on a file someone is still editing. This tool builds the commit from the paths you name, on top of the remote tip and without the shared index. It pushes that commit, then advances the checkout. Edits it was not given stay where they are, and it reports the paths that stop it instead of overwriting them.
+```sh
+echo 'second note' >> note.txt
+echo '# still editing' >> api.py
+```
 
-| | Choose it when |
-| --- | --- |
-| shared-git-publish | writers stay in one checkout with the Git index and remote you already have |
-| [Git worktree](https://git-scm.com/docs/git-worktree) | each writer can have a separate working tree and index |
-| [Jujutsu](https://docs.jj-vcs.dev/latest/working-copy/) | you want the working copy recorded as a commit, with separate workspaces |
-| [GitButler](https://gitbutler.com/) | you want to arrange parallel and stacked branches |
+**3. Push only your file.** In a real repository on another branch, add `--branch NAME`: without it this pushes to `main`.
 
-## Reference
+```sh
+shared-git-publish publish --repo . --path note.txt --message 'Update note'
+git status --short
+```
 
-| Command | Effect |
-| --- | --- |
-| `publish --repo R --path P --message M` | Build a commit on the remote tip without touching the shared index. Repeat `--path` for each working file. |
-| `publish-commit --repo R --tip OID --path P` | Send the already-committed history leading to the tip. Repeat `--path` to name the unit's paths. Review the entire outgoing history before running this command. |
-| `adopt --repo R --target OID` | Advance the current branch to a locally resolvable commit. It can align patch-equivalent history and skips genuinely unpublished local commits. |
+The first command prints one line of JSON with `"publication": {"status": "published"` (it was pushed) and `"adoption": {"status": "adopted"` (your checkout moved up). `git status` then shows only ` M api.py`: the other edit is still there.
 
-Both publish commands default to `--remote origin --branch main` and support
-`--no-adopt`. For working files, `--base` records where you began editing and
-`--source-root` supplies a reviewed tree of owned bytes. Use `--delete P` to
-remove a file whose base version is still on the remote. Use `--allow-empty`
-when an empty file is the intended replacement for a nonempty one.
+## Before you use it
 
-When somebody else changed your file on the remote, `publish` merges both
-changes if they do not touch the same lines. In shared logs it also keeps
-entries that both sides added at the same place: changelogs, backlogs, a few
-similar Markdown files, daily notes and `*.jsonl`. Two edits of one entry are a
-conflict. A conflict sends nothing, and the error names the folder that holds
-all versions.
+- **It works file by file.** Someone else's uncommitted edits inside a file you name go out too.
+- **Commit hooks do not run** (`pre-commit`, `commit-msg`). A `pre-push` hook does.
+- It really pushes. There is no dry run.
+- Give paths from the top of the repository, not from the folder you are in.
+- `refused` or `skipped` under `adoption` means your checkout did not move. If it says `published`, do not push again: read `reason`, fix that, then run `shared-git-publish adopt --repo . --target origin/main`.
+- It writes backup refs under `refs/shared-git-publish/` in your repository.
+- In a partial clone use Git 2.45 or newer.
+- Version 0.2.0 could push a shared log as an empty file. If you used it, [check your logs](https://github.com/elfenomenokim/shared-git-publish/blob/main/CHANGELOG.md#030---2026-12-24).
 
-Schema version 1 reports `publication.status` and `adoption.status`
-separately. A publication can land even when the local checkout refuses to advance.
-The publish commands exit 0 on success or no change. A standalone `adopt`
-exits 0 when adopted or current, 2 when refused, and 3 when skipped. An
-unconfirmed push needs remote reconciliation before another attempt.
+Every command, the merge rules and the exit codes are in the [reference](https://github.com/elfenomenokim/shared-git-publish/blob/main/docs/reference.md).
 
-`adopt` skips a checkout that has unpublished local commits. If a published
-commit replaced one of them, name the old one with `--superseded COMMIT`.
+[Changelog](https://github.com/elfenomenokim/shared-git-publish/blob/main/CHANGELOG.md) · [Contributing](https://github.com/elfenomenokim/shared-git-publish/blob/main/CONTRIBUTING.md) · [Security](https://github.com/elfenomenokim/shared-git-publish/blob/main/SECURITY.md) · [Report a problem](https://github.com/elfenomenokim/shared-git-publish/issues/new/choose)
 
-On successful adoption, `adoption.preserved_paths` lists unresolved local
-edits with a recorded base, including those retained by earlier runs. The list
-is refreshed even when the checkout is already current.
+---
 
-Adoption rehearses against a copy of the index. When it must retain staged
-intermediates, it writes backup refs under `refs/shared-git-publish/backup/`.
-Recognized automatic pairs expire after seven days. Pending recovery refs keep
-their payload until a later adoption can safely reconcile it.
+If it kept someone's work safe, a [star](https://github.com/elfenomenokim/shared-git-publish) helps others find it.
 
-## Limits
-
-A working-file publication cannot identify another writer's unstaged edits in
-the same file. Use a reviewed `--source-root` when edits overlap. Working-file
-publication accepts regular files and preserves their executable bit.
-Adoption can refuse overlapping edits, an active Git operation, or an index
-lock. The checkout holds those edits for you to resolve. A file with NUL bytes
-that both sides changed is always a conflict.
-
-CI runs the tests on macOS and Linux. On macOS we also ran them with Git 2.38.5
-and 2.43.7; only tests for partial clones fail there. In a partial clone
-(`git clone --filter=...`), use Git 2.45 or newer: with an older one, `adopt`
-can refuse.
-
-Run the local Git fixtures when contributing. [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[MIT licence](https://github.com/elfenomenokim/shared-git-publish/blob/main/LICENSE)
